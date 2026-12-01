@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import urllib.error
 import urllib.parse
@@ -30,92 +31,64 @@ def resolve_supabase_key(explicit_key=None):
     return ""
 
 
-class SupabaseHttpsBackend:
+class NeonHttpsBackend:
     """
-    Client léger passant 100 % par l'API REST HTTPS Supabase (port 443) :
-    contourne le blocage des ports PostgreSQL (5432 / 6543) sur le réseau de l'IUT.
+    Client SQL léger passant par l'API HTTPS native de Neon (port 443) :
+    contourne le blocage du port PostgreSQL 5432 sur le réseau de l'IUT.
     """
 
-    def __init__(self, base_url: str, api_key: str):
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key.strip()
-        if not self.api_key:
-            raise ValueError(
-                "La clé API publique Supabase (anon / publishable) est requise pour utiliser le mode HTTPS (port 443)."
-            )
+    def __init__(self, db_url: str):
+        self.db_url = db_url
+        parsed = urllib.parse.urlparse(db_url)
+        if not parsed.hostname:
+            raise ValueError("URL PostgreSQL Neon invalide (hôte manquant).")
+        self.endpoint = f"https://{parsed.hostname}/sql"
 
-    def _headers(self, prefer=None):
-        h = {
-            "apikey": self.api_key,
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        if prefer:
-            h["Prefer"] = prefer
-        return h
+    @staticmethod
+    def _to_dollar_params(sql: str) -> str:
+        idx = 0
+        def _repl(_):
+            nonlocal idx
+            idx += 1
+            return f"${idx}"
+        return re.sub(r"\?|%s", _repl, sql)
 
-    def _request(self, method: str, path: str, params: dict = None, payload=None, prefer: str = None):
-        url = f"{self.base_url}/rest/v1/{path.lstrip('/')}"
-        if params:
-            url += "?" + urllib.parse.urlencode(params, safe="(),.*:")
-        data_bytes = json.dumps(payload, default=str).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(url, data=data_bytes, headers=self._headers(prefer=prefer), method=method)
+    def query(self, sql: str, params=None):
+        q = self._to_dollar_params(sql)
+        payload = {"query": q}
+        if params is not None:
+            payload["params"] = [None if p is None else p for p in params]
+        data = json.dumps(payload, default=str).encode("utf-8")
+        req = urllib.request.Request(
+            self.endpoint,
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "Neon-Connection-String": self.db_url,
+                "Neon-Array-Mode": "true",
+            },
+            method="POST",
+        )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                body = resp.read().decode("utf-8")
-                if not body.strip():
-                    return []
-                return json.loads(body)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Erreur API HTTPS Supabase ({exc.code}) sur '{path}': {err_body}") from exc
+            raise RuntimeError(f"Erreur Neon HTTPS ({exc.code}) : {err_body}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Erreur réseau HTTPS vers Supabase : {exc.reason}") from exc
+            raise RuntimeError(f"Erreur réseau Neon HTTPS : {exc.reason}") from exc
 
-    def select_all(self, table: str, order_by: str = None, page_size: int = 1000) -> list[dict]:
-        all_rows = []
-        offset = 0
-        while True:
-            params = {"select": "*", "limit": str(page_size), "offset": str(offset)}
-            if order_by:
-                params["order"] = order_by
-            batch = self._request("GET", table, params=params)
-            if not batch:
-                break
-            all_rows.extend(batch)
-            if len(batch) < page_size:
-                break
-            offset += page_size
-        return all_rows
-
-    def insert_ignore_conflict(self, table: str, rows: list[dict], on_conflict: str = None):
-        if not rows:
-            return
-        params = {"on_conflict": on_conflict} if on_conflict else None
-        self._request("POST", table, params=params, payload=rows, prefer="resolution=ignore-duplicates,return=minimal")
-
-    def insert_one_returning(self, table: str, row: dict, id_col: str):
-        res = self._request("POST", table, payload=row, prefer="return=representation")
-        if isinstance(res, list) and res and id_col in res[0]:
-            return res[0][id_col]
-        if isinstance(res, dict) and id_col in res:
-            return res[id_col]
-        return None
-
-    def insert_many(self, table: str, rows: list[dict], chunk_size: int = 500):
-        for i in range(0, len(rows), chunk_size):
-            self._request("POST", table, payload=rows[i:i + chunk_size], prefer="return=minimal")
-
-    def delete_where(self, table: str, col: str, op: str, val):
-        self._request("DELETE", table, params={col: f"{op}.{val}"}, prefer="return=minimal")
+        fields = [f["name"] for f in res.get("fields", [])]
+        rows = [tuple(r) for r in res.get("rows", [])]
+        return fields, rows
 
 
 class UniversalDB:
     """
     Adaptateur universel :
-    1) Supabase HTTPS REST API (https://...supabase.co + clé anon/publishable) -> Port 443, non bloqué à l'IUT
-    2) PostgreSQL direct (postgresql://...) -> Ports 5432/6543 (Streamlit Cloud / réseau ouvert)
-    3) SQLite local (sqlite:///maison_droit.db) -> Fichier local hors-ligne
+    1) PostgreSQL direct (postgresql://...) -> port 5432 (Streamlit Cloud / réseau ouvert)
+    2) Repli automatique Neon HTTPS SQL (port 443) si le port 5432 est bloqué (réseau IUT)
+    3) SQLite local (sqlite:///maison_droit.db) -> hors-ligne
     """
 
     def __init__(self, db_url=None, supabase_key=None):
@@ -125,82 +98,132 @@ class UniversalDB:
 
         self.is_https_supabase = self.db_url.startswith("https://")
         self.is_postgres = self.db_url.startswith("postgresql://")
+        self.is_neon_https = False
+        self.neon_https = None
+        self.https = None
+        self.conn = None
 
         if self.is_https_supabase:
-            key = resolve_supabase_key(supabase_key)
-            self.https = SupabaseHttpsBackend(self.db_url, key)
-            self.conn = None
+            raise RuntimeError("Le mode Supabase HTTPS n'est plus utilisé. Renseignez DATABASE_URL (Neon).")
         elif self.is_postgres:
             try:
                 import psycopg2
-            except ImportError as exc:
-                raise ImportError(
-                    "Le pilote 'psycopg2-binary' est requis pour postgresql://. "
-                    "Installez-le avec : pip install psycopg2-binary"
-                ) from exc
-            self.conn = psycopg2.connect(self.db_url)
-            self.conn.autocommit = False
-            self.https = None
+                self.conn = psycopg2.connect(self.db_url, connect_timeout=4)
+                self.conn.autocommit = False
+            except Exception:
+                if "neon.tech" in self.db_url:
+                    self.neon_https = NeonHttpsBackend(self.db_url)
+                    self.is_neon_https = True
+                else:
+                    raise
         else:
             path = self.db_url.replace("sqlite:///", "") if self.db_url.startswith("sqlite:///") else self.db_url
             self.sqlite_path = path
             self.conn = sqlite3.connect(path, check_same_thread=False)
             self.conn.execute("PRAGMA foreign_keys = ON;")
-            self.https = None
 
     def _adapt_sql(self, sql):
-        if self.is_postgres:
+        if self.is_postgres and not self.is_neon_https:
             return sql.replace("?", "%s")
         return sql
 
     def execute(self, sql, params=None):
+        if self.is_neon_https:
+            return self.neon_https.query(sql, params)
         cur = self.conn.cursor()
         q = self._adapt_sql(sql)
-        if params is not None:
-            cur.execute(q, params)
-        else:
-            cur.execute(q)
+        cur.execute(q, params) if params is not None else cur.execute(q)
         return cur
 
     def executemany(self, sql, seq_params):
         if not seq_params:
             return
+        if self.is_neon_https:
+            for p in seq_params:
+                self.neon_https.query(sql, p)
+            return
         cur = self.conn.cursor()
-        q = self._adapt_sql(sql)
-        cur.executemany(q, seq_params)
+        cur.executemany(self._adapt_sql(sql), seq_params)
         return cur
 
-    def executescript(self, script_sql):
-        cur = self.conn.cursor()
-        if self.is_postgres:
-            for stmt in script_sql.split(";"):
-                s = stmt.strip()
-                if s:
-                    cur.execute(s)
-        else:
-            cur.executescript(script_sql)
-
     def fetchone(self, sql, params=None):
+        if self.is_neon_https:
+            _, rows = self.neon_https.query(sql, params)
+            return rows[0] if rows else None
         cur = self.execute(sql, params)
         return cur.fetchone()
 
     def fetchall(self, sql, params=None):
+        if self.is_neon_https:
+            _, rows = self.neon_https.query(sql, params)
+            return rows
         cur = self.execute(sql, params)
         return cur.fetchall()
 
     def insert_returning_id(self, sql_with_returning, params):
-        cur = self.execute(sql_with_returning, params)
-        row = cur.fetchone()
+        row = self.fetchone(sql_with_returning, params)
         return row[0] if row else None
 
+    def bulk_insert(self, table: str, cols: list, rows: list, returning: str = None, chunk_size: int = 200):
+        """Insertion rapide par lots compatible PostgreSQL direct, Neon HTTPS (443) et SQLite."""
+        if not rows:
+            return []
+        col_str = ", ".join(cols)
+        ret_clause = f" RETURNING {returning}" if returning else ""
+        results = []
+
+        if self.is_neon_https:
+            ncols = len(cols)
+            for i in range(0, len(rows), chunk_size):
+                chunk = rows[i:i + chunk_size]
+                placeholders = []
+                flat_params = []
+                for r_idx, row in enumerate(chunk):
+                    base = r_idx * ncols
+                    ph = ", ".join(f"${base + c_idx + 1}" for c_idx in range(ncols))
+                    placeholders.append(f"({ph})")
+                    flat_params.extend(row)
+                sql = f"INSERT INTO {table} ({col_str}) VALUES {', '.join(placeholders)}{ret_clause}"
+                _, res_rows = self.neon_https.query(sql, flat_params)
+                if returning:
+                    results.extend([r[0] for r in res_rows])
+            return results
+
+        if self.is_postgres:
+            from psycopg2.extras import execute_values
+            cur = self.conn.cursor()
+            for i in range(0, len(rows), chunk_size):
+                chunk = rows[i:i + chunk_size]
+                res = execute_values(
+                    cur,
+                    f"INSERT INTO {table} ({col_str}) VALUES %s{ret_clause}",
+                    chunk,
+                    fetch=bool(returning),
+                )
+                if returning:
+                    results.extend([r[0] for r in res])
+            return results
+
+        # SQLite
+        ph = ", ".join(["?"] * len(cols))
+        sql = f"INSERT INTO {table} ({col_str}) VALUES ({ph}){ret_clause}"
+        if returning:
+            for row in rows:
+                results.append(self.insert_returning_id(sql, row))
+        else:
+            self.executemany(sql, rows)
+        return results
+
     def read_df(self, sql, params=None):
+        if self.is_neon_https:
+            fields, rows = self.neon_https.query(sql, params)
+            return pd.DataFrame(rows, columns=fields)
         q = self._adapt_sql(sql)
         if self.is_postgres:
             cur = self.conn.cursor()
             cur.execute(q, params or ())
             cols = [desc[0] for desc in cur.description]
-            rows = cur.fetchall()
-            return pd.DataFrame(rows, columns=cols)
+            return pd.DataFrame(cur.fetchall(), columns=cols)
         return pd.read_sql_query(q, self.conn, params=params)
 
     def commit(self):

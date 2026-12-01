@@ -7,12 +7,10 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from db_adapter import UniversalDB, resolve_supabase_key
-from etl_pipeline import init_schema_and_nomenclatures
+from db_adapter import UniversalDB
 
 st.set_page_config(
     page_title="Maison du Droit de Vannes — Point Justice",
-    page_icon="⚖️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -40,222 +38,281 @@ st.markdown("""
 MOIS_LABELS = {
     1: "01 - Janvier", 2: "02 - Février", 3: "03 - Mars", 4: "04 - Avril",
     5: "05 - Mai", 6: "06 - Juin", 7: "07 - Juillet", 8: "08 - Août",
-    9: "09 - Septembre", 10: "10 - Octobre", 11: "11 - Novembre", 12: "12 - Décembre"
+    9: "09 - Septembre", 10: "10 - Octobre", 11: "11 - Novembre", 12: "12 - Décembre",
 }
 
-# Repli optionnel si aucun fichier .streamlit/secrets.toml ou variable d'environnement n'est défini
-FALLBACK_SUPABASE_URL = ""
-FALLBACK_SUPABASE_KEY = ""
+DOMAINES_DROIT = {
+    "1": "Droit de la famille / des personnes",
+    "2": "Droit du logement",
+    "3": "Droit de la consommation",
+    "4": "Autres domaines du droit civil",
+    "5": "Droit du travail / affaires / associations",
+    "6": "Droit de la protection sociale",
+    "7": "Droit pénal",
+    "8": "Droit administratif",
+    "9": "Démarches et formalités",
+}
+
+CATEGORIES_SOLUTIONS = {
+    "1": "Information",
+    "2": "Aide aux démarches",
+    "3": "Aide à la rédaction",
+    "4": "Orientation professionnel du droit",
+    "5": "Orientation MARD",
+    "6": "Orientation administration",
+    "7": "Orientation association",
+    "8": "Orientation santé / social",
+    "9": "Orientation organisme privé",
+}
 
 
-def get_client_db_config():
+def get_client_db_url():
     url = ""
-    key = ""
     try:
-        if "SUPABASE_URL" in st.secrets:
-            url = str(st.secrets["SUPABASE_URL"]).strip()
-        elif "DATABASE_URL" in st.secrets:
+        if "DATABASE_URL" in st.secrets:
             url = str(st.secrets["DATABASE_URL"]).strip()
-        if "SUPABASE_KEY" in st.secrets:
-            key = str(st.secrets["SUPABASE_KEY"]).strip()
     except Exception:
         pass
-
     if not url:
-        url = (os.environ.get("SUPABASE_URL") or os.environ.get("DATABASE_URL") or FALLBACK_SUPABASE_URL or "").strip()
-    if not key:
-        key = resolve_supabase_key(FALLBACK_SUPABASE_KEY)
+        url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
         url = "sqlite:///maison_droit.db"
-    return url, key
+    return url
 
 
-CLIENT_DB_URL, CLIENT_SUPABASE_KEY = get_client_db_config()
+CLIENT_DB_URL = get_client_db_url()
 
 
-def get_db():
-    db = UniversalDB(CLIENT_DB_URL, supabase_key=CLIENT_SUPABASE_KEY)
-    init_schema_and_nomenclatures(db)
-    return db
+def _code_str(val):
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    s = str(val).strip()
+    if not s or s.lower() == "none":
+        return None
+    if s.endswith(".0") and s[:-2].isdigit():
+        return s[:-2]
+    return s
 
 
-def _build_joined_dataframes(db: UniversalDB):
-    if db.is_https_supabase:
-        ent_rows = db.https.select_all("entretien")
-        if not ent_rows:
-            empty_ent = pd.DataFrame(columns=[
-                "id_entretien", "num_fiche_annuel", "date_entretien", "annee", "mois", "mois_label",
-                "nb_enfants_charge", "code_mode", "mode", "duree", "sexe", "code_age", "age",
-                "vient_pour", "situation_familiale", "modele_familial", "profession",
-                "code_ressource", "ressource", "code_origine", "origine", "cat_origine",
-                "commune", "epci", "code_quartier", "quartier", "est_qpv", "lieu_permanence", "partenaire"
-            ])
-            empty_dem = pd.DataFrame(columns=["id_entretien", "ordre_demande", "code_demande", "libelle_demande", "code_domaine", "libelle_domaine"])
-            empty_rep = pd.DataFrame(columns=["id_entretien", "ordre_reponse", "code_reponse", "libelle_reponse", "code_cat_reponse", "libelle_cat_reponse"])
-            anom_rows = db.https.select_all("anomalie_import", order_by="id_anomalie.asc")
-            return empty_ent, empty_dem, empty_rep, pd.DataFrame(anom_rows)
+def _strip_prefix(lib: str, prefix: str) -> str:
+    if lib and prefix and lib.startswith(prefix) and len(lib) > len(prefix):
+        return lib[len(prefix):].strip(" -:")
+    return lib
 
-        df_ent = pd.DataFrame(ent_rows)
-        modes_m = {r["code_mode"]: r["libelle_mode"] for r in db.https.select_all("mode_entretien")}
-        durees_m = {r["code_duree"]: r["libelle_duree"] for r in db.https.select_all("duree")}
-        sexes_m = {r["code_sexe"]: r["libelle_sexe"] for r in db.https.select_all("sexe")}
-        ages_m = {r["code_age"]: r["libelle_age"] for r in db.https.select_all("tranche_age")}
-        vp_m = {r["code_vient_pour"]: r["libelle_vient_pour"] for r in db.https.select_all("vient_pour")}
-        sf_m = {r["code_sit_fam"]: r["libelle_sit_fam"] for r in db.https.select_all("situation_familiale")}
-        mf_m = {r["code_modele_fam"]: r["libelle_modele_fam"] for r in db.https.select_all("modele_familial")}
-        prof_m = {r["code_prof"]: r["libelle_prof"] for r in db.https.select_all("profession")}
-        ress_m = {r["code_ressource"]: r["libelle_ressource"] for r in db.https.select_all("ressource")}
-        orig_rows = db.https.select_all("origine_contact")
-        cat_orig_m = {r["code_cat_origine"]: r["libelle_cat_origine"] for r in db.https.select_all("categorie_origine")}
-        orig_m = {r["code_origine"]: r["libelle_origine"] for r in orig_rows}
-        orig_cat_link = {r["code_origine"]: cat_orig_m.get(r.get("code_cat_origine")) for r in orig_rows}
 
-        epci_m = {r["id_epci"]: r["nom_epci"] for r in db.https.select_all("epci")}
-        com_rows = db.https.select_all("commune")
-        com_m = {r["id_commune"]: r["nom_commune"] for r in com_rows}
-        com_epci_m = {r["id_commune"]: epci_m.get(r.get("id_epci")) for r in com_rows}
-
-        quart_rows = db.https.select_all("quartier")
-        q_code_m = {r["id_quartier"]: r["code_quartier"] for r in quart_rows}
-        q_nom_m = {r["id_quartier"]: r["nom_quartier"] for r in quart_rows}
-        q_qpv_m = {r["id_quartier"]: int(r.get("est_qpv") or 0) for r in quart_rows}
-
-        lieu_m = {r["id_lieu"]: r["nom_lieu"] for r in db.https.select_all("lieu_permanence")}
-        part_m = {r["id_partenaire"]: r["nom_partenaire"] for r in db.https.select_all("partenaire")}
-
-        df_ent["mode"] = df_ent["code_mode"].map(modes_m)
-        df_ent["duree"] = df_ent["code_duree"].map(durees_m)
-        df_ent["sexe"] = df_ent["code_sexe"].map(sexes_m)
-        df_ent["age"] = df_ent["code_age"].map(ages_m)
-        df_ent["vient_pour"] = df_ent["code_vient_pour"].map(vp_m)
-        df_ent["situation_familiale"] = df_ent["code_sit_fam"].map(sf_m)
-        df_ent["modele_familial"] = df_ent["code_modele_fam"].map(mf_m)
-        df_ent["profession"] = df_ent["code_prof"].map(prof_m)
-        df_ent["ressource"] = df_ent["code_ressource"].map(ress_m)
-        df_ent["origine"] = df_ent["code_origine"].map(orig_m)
-        df_ent["cat_origine"] = df_ent["code_origine"].map(orig_cat_link)
-        df_ent["commune"] = df_ent["id_commune"].map(com_m)
-        df_ent["epci"] = df_ent["id_commune"].map(com_epci_m)
-        df_ent["code_quartier"] = df_ent["id_quartier"].map(q_code_m)
-        df_ent["quartier"] = df_ent["id_quartier"].map(q_nom_m)
-        df_ent["est_qpv"] = df_ent["id_quartier"].map(q_qpv_m).fillna(0).astype(int)
-        df_ent["lieu_permanence"] = df_ent["id_lieu"].map(lieu_m)
-        df_ent["partenaire"] = df_ent["id_partenaire"].map(part_m)
-        df_ent["mois_label"] = df_ent["mois"].map(MOIS_LABELS)
-
-        conc_rows = db.https.select_all("concerner")
-        nd_rows = db.https.select_all("nature_demande")
-        dd_m = {r["code_domaine"]: r["libelle_domaine"] for r in db.https.select_all("domaine_droit")}
-        nd_lib_m = {r["code_demande"]: r["libelle_demande"] for r in nd_rows}
-        nd_dom_code_m = {r["code_demande"]: r["code_domaine"] for r in nd_rows}
-        if conc_rows:
-            df_dem = pd.DataFrame(conc_rows)
-            df_dem["libelle_demande"] = df_dem["code_demande"].map(nd_lib_m)
-            df_dem["code_domaine"] = df_dem["code_demande"].map(nd_dom_code_m)
-            df_dem["libelle_domaine"] = df_dem["code_domaine"].map(dd_m)
-        else:
-            df_dem = pd.DataFrame(columns=["id_entretien", "ordre_demande", "code_demande", "libelle_demande", "code_domaine", "libelle_domaine"])
-
-        app_rows = db.https.select_all("apporter")
-        tr_rows = db.https.select_all("type_reponse")
-        cr_m = {r["code_cat_reponse"]: r["libelle_cat_reponse"] for r in db.https.select_all("categorie_reponse")}
-        tr_lib_m = {r["code_reponse"]: r["libelle_reponse"] for r in tr_rows}
-        tr_cat_code_m = {r["code_reponse"]: r["code_cat_reponse"] for r in tr_rows}
-        if app_rows:
-            df_rep = pd.DataFrame(app_rows)
-            df_rep["libelle_reponse"] = df_rep["code_reponse"].map(tr_lib_m)
-            df_rep["code_cat_reponse"] = df_rep["code_reponse"].map(tr_cat_code_m)
-            df_rep["libelle_cat_reponse"] = df_rep["code_cat_reponse"].map(cr_m)
-        else:
-            df_rep = pd.DataFrame(columns=["id_entretien", "ordre_reponse", "code_reponse", "libelle_reponse", "code_cat_reponse", "libelle_cat_reponse"])
-
-        df_anom = pd.DataFrame(db.https.select_all("anomalie_import", order_by="id_anomalie.asc"))
-        return df_ent, df_dem, df_rep, df_anom
-
-    q_ent = """
-    SELECT 
-        e.id_entretien, e.num_fiche_annuel, e.date_entretien, e.annee, e.mois, e.nb_enfants_charge,
-        m.code_mode, m.libelle_mode AS mode,
-        d.libelle_duree AS duree,
-        s.libelle_sexe AS sexe,
-        a.code_age, a.libelle_age AS age,
-        vp.libelle_vient_pour AS vient_pour,
-        sf.libelle_sit_fam AS situation_familiale,
-        mf.libelle_modele_fam AS modele_familial,
-        p.libelle_prof AS profession,
-        r.code_ressource, r.libelle_ressource AS ressource,
-        o.code_origine, o.libelle_origine AS origine,
-        co.libelle_cat_origine AS cat_origine,
-        c.nom_commune AS commune,
-        ep.nom_epci AS epci,
-        q.code_quartier, q.nom_quartier AS quartier,
-        COALESCE(q.est_qpv, 0) AS est_qpv,
-        l.nom_lieu AS lieu_permanence,
-        pt.nom_partenaire AS partenaire
-    FROM entretien e
-    LEFT JOIN mode_entretien m ON e.code_mode = m.code_mode
-    LEFT JOIN duree d ON e.code_duree = d.code_duree
-    LEFT JOIN sexe s ON e.code_sexe = s.code_sexe
-    LEFT JOIN tranche_age a ON e.code_age = a.code_age
-    LEFT JOIN vient_pour vp ON e.code_vient_pour = vp.code_vient_pour
-    LEFT JOIN situation_familiale sf ON e.code_sit_fam = sf.code_sit_fam
-    LEFT JOIN modele_familial mf ON e.code_modele_fam = mf.code_modele_fam
-    LEFT JOIN profession p ON e.code_prof = p.code_prof
-    LEFT JOIN ressource r ON e.code_ressource = r.code_ressource
-    LEFT JOIN origine_contact o ON e.code_origine = o.code_origine
-    LEFT JOIN categorie_origine co ON o.code_cat_origine = co.code_cat_origine
-    LEFT JOIN commune c ON e.id_commune = c.id_commune
-    LEFT JOIN epci ep ON c.id_epci = ep.id_epci
-    LEFT JOIN quartier q ON e.id_quartier = q.id_quartier
-    LEFT JOIN lieu_permanence l ON e.id_lieu = l.id_lieu
-    LEFT JOIN partenaire pt ON e.id_partenaire = pt.id_partenaire
-    """
-    df_ent = db.read_df(q_ent)
-    if len(df_ent) > 0:
-        df_ent["mois_label"] = df_ent["mois"].map(MOIS_LABELS)
-
-    df_dem = db.read_df("""
-        SELECT c.id_entretien, c.ordre_demande, nd.code_demande, nd.libelle_demande,
-               dd.code_domaine, dd.libelle_domaine
-        FROM concerner c
-        JOIN nature_demande nd ON c.code_demande = nd.code_demande
-        JOIN domaine_droit dd ON nd.code_domaine = dd.code_domaine
+def _load_all_from_db(db: UniversalDB):
+    df_ent_raw = db.read_df("""
+        SELECT num, date_ent, mode, duree, sexe, age, vient_pr,
+               sit_fam, enfant, modele_fam, profession, ress,
+               origine, commune, partenaire
+        FROM entretien
+        ORDER BY num
     """)
-    df_rep = db.read_df("""
-        SELECT a.id_entretien, a.ordre_reponse, tr.code_reponse, tr.libelle_reponse,
-               cr.code_cat_reponse, cr.libelle_cat_reponse
-        FROM apporter a
-        JOIN type_reponse tr ON a.code_reponse = tr.code_reponse
-        JOIN categorie_reponse cr ON tr.code_cat_reponse = cr.code_cat_reponse
-    """)
-    df_anom = db.read_df("SELECT * FROM anomalie_import ORDER BY id_anomalie")
-    return df_ent, df_dem, df_rep, df_anom
+    df_dem_raw = db.read_df("SELECT num, pos, nature FROM demande")
+    df_sol_raw = db.read_df("SELECT num, pos, nature FROM solution")
+
+    df_mod = db.read_df("SELECT UPPER(tab) AS tab, pos, TRIM(code) AS code, pos_m, TRIM(lib_m) AS lib_m FROM modalite ORDER BY tab, pos, pos_m")
+    df_valc = db.read_df("SELECT UPPER(tab) AS tab, pos, pos_c, TRIM(lib) AS lib FROM valeurs_c ORDER BY tab, pos, pos_c")
+    df_var = db.read_df("SELECT UPPER(tab) AS tab, pos, UPPER(lib) AS lib, defval FROM variable")
+    df_plage = db.read_df("SELECT UPPER(tab) AS tab, pos, val_min, val_max FROM plage")
+    df_agglo = db.read_df("SELECT code_a, nom_a, acronyme FROM agglo")
+    df_commune = db.read_df("SELECT code_c, nom_c, code_a FROM commune")
+    df_quartier = db.read_df("SELECT code_q, nom_q, insee_iris, code_c FROM quartier")
+
+    try:
+        df_anom = db.read_df("SELECT * FROM anomalie_import ORDER BY id_anomalie")
+    except Exception:
+        df_anom = pd.DataFrame()
+
+    # Dictionnaires de la métabase (MODALITE, VALEURS_C, PLAGE)
+    mod_maps = {}
+    for _, r in df_mod.iterrows():
+        key = (str(r["tab"]), int(r["pos"]))
+        mod_maps.setdefault(key, {})[str(r["code"])] = str(r["lib_m"])
+
+    valc_lists = {}
+    valc_by_posc = {}
+    for _, r in df_valc.iterrows():
+        key = (str(r["tab"]), int(r["pos"]))
+        valc_lists.setdefault(key, []).append(str(r["lib"]))
+        valc_by_posc.setdefault(key, {})[int(r["pos_c"])] = str(r["lib"])
+
+    defval_map = {}
+    for _, r in df_var.iterrows():
+        if pd.notna(r["defval"]):
+            defval_map[(str(r["tab"]), int(r["pos"]))] = int(r["defval"])
+
+    plage_enfant = (0, 13)
+    if len(df_plage) > 0:
+        row_p = df_plage[(df_plage["tab"] == "ENTRETIEN") & (df_plage["pos"].astype(int) == 9)]
+        if len(row_p) > 0:
+            plage_enfant = (int(row_p.iloc[0]["val_min"]), int(row_p.iloc[0]["val_max"]))
+
+    # Dictionnaires géographiques (AGGLO, COMMUNE, QUARTIER)
+    agglo_labels = {}
+    for _, r in df_agglo.iterrows():
+        nom_a = str(r["nom_a"]).strip()
+        acro = str(r["acronyme"]).strip() if pd.notna(r["acronyme"]) else ""
+        agglo_labels[int(r["code_a"])] = f"{acro} — {nom_a}" if acro else nom_a
+
+    commune_to_epci = {}
+    code_c_to_nom = {}
+    code_c_to_epci = {}
+    for _, r in df_commune.iterrows():
+        cc = int(r["code_c"])
+        nom_c = str(r["nom_c"]).strip()
+        code_c_to_nom[cc] = nom_c
+        if pd.notna(r["code_a"]):
+            epci_lbl = agglo_labels.get(int(r["code_a"]), "Autres communes du Morbihan (56)")
+        elif nom_c.upper().startswith("HORS 56"):
+            epci_lbl = "Hors Morbihan (Hors 56)"
+        else:
+            epci_lbl = "Autres communes du Morbihan (56)"
+        commune_to_epci[nom_c] = epci_lbl
+        code_c_to_epci[cc] = epci_lbl
+
+    qpv_info = {}
+    for _, r in df_quartier.iterrows():
+        nom_q = str(r["nom_q"]).strip()
+        cc = int(r["code_c"])
+        qpv_info[nom_q] = {
+            "quartier": nom_q,
+            "commune_parente": code_c_to_nom.get(cc, nom_q),
+            "epci": code_c_to_epci.get(cc, "Autres communes du Morbihan (56)"),
+        }
+
+    # Construction de df_ent enrichi
+    if len(df_ent_raw) == 0:
+        df_ent = pd.DataFrame(columns=[
+            "id_entretien", "date_entretien", "annee", "mois", "mois_label",
+            "nb_enfants_charge", "code_mode", "mode", "duree", "sexe", "code_age", "age",
+            "vient_pour", "situation_familiale", "modele_familial", "profession",
+            "code_ressource", "ressource", "code_origine", "origine",
+            "commune_brute", "commune", "epci", "quartier", "est_qpv",
+            "lieu_permanence", "partenaire",
+        ])
+    else:
+        df_ent = pd.DataFrame()
+        df_ent["id_entretien"] = pd.to_numeric(df_ent_raw["num"], errors="coerce").astype("Int64")
+        dt_series = pd.to_datetime(df_ent_raw["date_ent"], errors="coerce")
+        df_ent["date_entretien"] = dt_series.dt.strftime("%Y-%m-%d")
+        df_ent["annee"] = dt_series.dt.year.astype("Int64")
+        df_ent["mois"] = dt_series.dt.month.astype("Int64")
+        df_ent["mois_label"] = df_ent["mois"].map(MOIS_LABELS)
+        df_ent["nb_enfants_charge"] = pd.to_numeric(df_ent_raw["enfant"], errors="coerce")
+
+        df_ent["code_mode"] = df_ent_raw["mode"].map(_code_str)
+        df_ent["mode"] = df_ent["code_mode"].map(mod_maps.get(("ENTRETIEN", 3), {}))
+        df_ent["duree"] = df_ent_raw["duree"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 4), {}))
+        df_ent["sexe"] = df_ent_raw["sexe"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 5), {}))
+        df_ent["code_age"] = df_ent_raw["age"].map(_code_str).fillna("nc")
+        df_ent["age"] = df_ent["code_age"].map(mod_maps.get(("ENTRETIEN", 6), {})).fillna("Non renseigné")
+        df_ent["vient_pour"] = df_ent_raw["vient_pr"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 7), {}))
+        df_ent["situation_familiale"] = df_ent_raw["sit_fam"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 8), {}))
+        df_ent["modele_familial"] = df_ent_raw["modele_fam"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 10), {}))
+        df_ent["profession"] = df_ent_raw["profession"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 11), {}))
+        df_ent["code_ressource"] = df_ent_raw["ress"].map(_code_str).fillna("11")
+        df_ent["ressource"] = df_ent["code_ressource"].map(mod_maps.get(("ENTRETIEN", 12), {})).fillna("Non renseigné")
+        df_ent["code_origine"] = df_ent_raw["origine"].map(_code_str)
+        df_ent["origine"] = df_ent["code_origine"].map(mod_maps.get(("ENTRETIEN", 13), {}))
+
+        com_brutes = df_ent_raw["commune"].fillna("").astype(str).str.strip()
+        df_ent["commune_brute"] = com_brutes.replace("", np.nan)
+
+        def _resolve_geo(c_val):
+            if not c_val:
+                return None, None, None, 0
+            if c_val in qpv_info:
+                qi = qpv_info[c_val]
+                return qi["commune_parente"], qi["epci"], qi["quartier"], 1
+            if c_val in commune_to_epci:
+                return c_val, commune_to_epci[c_val], None, 0
+            epci_fb = "Hors Morbihan (Hors 56)" if "HORS 56" in c_val.upper() else "Autres communes du Morbihan (56)"
+            return c_val, epci_fb, None, 0
+
+        geo_tuples = [_resolve_geo(v) for v in com_brutes]
+        df_ent["commune"] = [t[0] for t in geo_tuples]
+        df_ent["epci"] = [t[1] for t in geo_tuples]
+        df_ent["quartier"] = [t[2] for t in geo_tuples]
+        df_ent["est_qpv"] = [t[3] for t in geo_tuples]
+
+        part_s = df_ent_raw["partenaire"].fillna("Néant").astype(str).str.strip()
+        df_ent["partenaire"] = part_s
+        df_ent["lieu_permanence"] = np.where(
+            part_s == "PJ AQTA", "PJ AQTA",
+            np.where(part_s == "PJ Questembert", "PJ Questembert", "Maison du Droit Vannes"),
+        )
+
+    # Demandes enrichies
+    dem_mod = mod_maps.get(("DEMANDE", 3), {})
+    if len(df_dem_raw) > 0:
+        df_dem = pd.DataFrame()
+        df_dem["id_entretien"] = pd.to_numeric(df_dem_raw["num"], errors="coerce").astype("Int64")
+        df_dem["ordre_demande"] = pd.to_numeric(df_dem_raw["pos"], errors="coerce").astype("Int64")
+        df_dem["code_demande"] = df_dem_raw["nature"].map(_code_str)
+        df_dem["code_domaine"] = df_dem["code_demande"].astype(str).str[0]
+        df_dem["libelle_domaine"] = df_dem["code_domaine"].map(DOMAINES_DROIT).fillna("Autre")
+        df_dem["libelle_demande"] = [
+            _strip_prefix(dem_mod.get(c, c or ""), DOMAINES_DROIT.get(d, ""))
+            for c, d in zip(df_dem["code_demande"], df_dem["code_domaine"])
+        ]
+    else:
+        df_dem = pd.DataFrame(columns=["id_entretien", "ordre_demande", "code_demande", "code_domaine", "libelle_domaine", "libelle_demande"])
+
+    # Solutions enrichies
+    sol_mod = mod_maps.get(("SOLUTION", 3), {})
+    if len(df_sol_raw) > 0:
+        df_rep = pd.DataFrame()
+        df_rep["id_entretien"] = pd.to_numeric(df_sol_raw["num"], errors="coerce").astype("Int64")
+        df_rep["ordre_reponse"] = pd.to_numeric(df_sol_raw["pos"], errors="coerce").astype("Int64")
+        df_rep["code_reponse"] = df_sol_raw["nature"].map(_code_str)
+        df_rep["code_cat_reponse"] = df_rep["code_reponse"].astype(str).str[0]
+        df_rep["libelle_cat_reponse"] = df_rep["code_cat_reponse"].map(CATEGORIES_SOLUTIONS).fillna("Autre")
+        df_rep["libelle_reponse"] = [
+            _strip_prefix(sol_mod.get(c, c or ""), CATEGORIES_SOLUTIONS.get(cat, ""))
+            for c, cat in zip(df_rep["code_reponse"], df_rep["code_cat_reponse"])
+        ]
+    else:
+        df_rep = pd.DataFrame(columns=["id_entretien", "ordre_reponse", "code_reponse", "code_cat_reponse", "libelle_cat_reponse", "libelle_reponse"])
+
+    meta = {
+        "mod_maps": mod_maps,
+        "valc_lists": valc_lists,
+        "valc_by_posc": valc_by_posc,
+        "defval_map": defval_map,
+        "plage_enfant": plage_enfant,
+    }
+    return df_ent, df_dem, df_rep, df_anom, meta
 
 
-@st.cache_data(ttl=30)
-def load_data(db_url_key, supa_key):
-    db = UniversalDB(db_url_key, supabase_key=supa_key)
-    init_schema_and_nomenclatures(db)
-    ent, dem, rep, anom = _build_joined_dataframes(db)
+@st.cache_data(ttl=600)
+def load_data(db_url_key):
+    db = UniversalDB(db_url_key)
+    result = _load_all_from_db(db)
     db.close()
-    return ent, dem, rep, anom
+    return result
 
 
 try:
-    df_ent, df_dem, df_rep, df_anom = load_data(CLIENT_DB_URL, CLIENT_SUPABASE_KEY)
-except Exception:
-    st.error("Impossible d'accéder aux données pour le moment. Veuillez réessayer.")
+    df_ent, df_dem, df_rep, df_anom, meta = load_data(CLIENT_DB_URL)
+except Exception as exc:
+    st.error("Impossible d'accéder à la base de données pour le moment. Veuillez réessayer.")
+    with st.expander("Détail technique"):
+        st.code(str(exc))
     st.stop()
 
 st.markdown("""
 <div class="main-header">
-    <h1>⚖️ Maison du Droit de Vannes — Point Justice</h1>
-    <p>Suivi des entretiens, Bilans territoriaux & financeurs, Saisie quotidienne & Analyse des profils</p>
+    <h1>Maison du Droit de Vannes — Point Justice</h1>
+    <p>Suivi des entretiens, Bilans territoriaux et financeurs, Saisie quotidienne et Analyse des profils</p>
 </div>
 """, unsafe_allow_html=True)
 
-st.sidebar.header(" Filtres d'analyse")
-
+st.sidebar.header("Filtres d'analyse")
+logo_path = os.path.join(os.path.dirname(__file__), "logo_maison_droit.png")
+if os.path.exists(logo_path):
+    st.sidebar.image(logo_path, width=210)
+    st.sidebar.divider()
 annees_dispo = sorted(df_ent["annee"].dropna().astype(int).unique().tolist()) if len(df_ent) > 0 else [2024]
 sel_annees = st.sidebar.multiselect("Année(s)", annees_dispo, default=annees_dispo)
 
@@ -263,7 +320,7 @@ bilan_preset = st.sidebar.selectbox(
     "Bilan prédéfini (Financeurs)",
     [
         "Tous les entretiens",
-        "Quartiers Prioritaires (QPV Vannes)",
+        "Quartiers Prioritaires (QPV)",
         "Jeunes (-25 ans)",
         "Public CAF (Familles avec enfant(s))",
         "Ville de Vannes",
@@ -275,7 +332,7 @@ bilan_preset = st.sidebar.selectbox(
 )
 
 epci_options = ["Tous"] + sorted(df_ent["epci"].dropna().unique().tolist())
-sel_epci = st.sidebar.selectbox("Territoire (EPCI)", epci_options)
+sel_epci = st.sidebar.selectbox("Territoire (EPCI / Agglomération)", epci_options)
 
 lieu_options = ["Tous"] + sorted(df_ent["lieu_permanence"].dropna().unique().tolist())
 sel_lieu = st.sidebar.selectbox("Lieu de permanence", lieu_options)
@@ -283,7 +340,7 @@ sel_lieu = st.sidebar.selectbox("Lieu de permanence", lieu_options)
 mode_options = sorted(df_ent["mode"].dropna().unique().tolist())
 sel_modes = st.sidebar.multiselect("Mode d'entretien", mode_options, default=mode_options)
 
-mois_options = sorted(df_ent["mois"].dropna().unique().tolist())
+mois_options = sorted(df_ent["mois"].dropna().astype(int).unique().tolist())
 sel_mois = st.sidebar.multiselect(
     "Mois",
     mois_options,
@@ -295,7 +352,7 @@ df_f = df_ent.copy()
 if len(df_f) > 0:
     if sel_annees:
         df_f = df_f[df_f["annee"].isin(sel_annees)]
-    if bilan_preset == "Quartiers Prioritaires (QPV Vannes)":
+    if bilan_preset == "Quartiers Prioritaires (QPV)":
         df_f = df_f[df_f["est_qpv"] == 1]
     elif bilan_preset == "Jeunes (-25 ans)":
         df_f = df_f[df_f["code_age"].isin(["1", "2"])]
@@ -321,16 +378,16 @@ if len(df_f) > 0:
     if sel_mois:
         df_f = df_f[df_f["mois"].isin(sel_mois)]
 
-ids_filtres = set(df_f["id_entretien"]) if len(df_f) > 0 else set()
+ids_filtres = set(df_f["id_entretien"].dropna()) if len(df_f) > 0 else set()
 dem_f = df_dem[df_dem["id_entretien"].isin(ids_filtres)] if len(df_dem) > 0 else df_dem
 rep_f = df_rep[df_rep["id_entretien"].isin(ids_filtres)] if len(df_rep) > 0 else df_rep
 
 tab_dash, tab_saisie, tab_afc, tab_export, tab_qualite = st.tabs([
-    " Tableau de bord dataviz",
-    " Saisie entretien",
-    " Profils des appelants AFC",
-    " Export Excel",
-    f" Journal d'audit ETL ({len(df_anom)})",
+    "Tableau de bord dataviz",
+    "Saisie entretien",
+    "Profils des appelants (AFC)",
+    "Export Excel",
+    f"Journal d'audit ETL ({len(df_anom)})",
 ])
 
 with tab_dash:
@@ -393,7 +450,7 @@ with tab_dash:
 
         col3, col4 = st.columns(2)
         with col3:
-            st.subheader("Profil sociodémographique (Âge & Ressources)")
+            st.subheader("Profil sociodémographique (Âge et Ressources)")
             sub_c1, sub_c2 = st.columns(2)
             age_df = df_f[df_f["code_age"] != "nc"].groupby("age", as_index=False).size()
             fig_age = px.pie(
@@ -427,7 +484,7 @@ with tab_dash:
             sub_c2.plotly_chart(fig_ress, use_container_width=True)
 
         with col4:
-            st.subheader("Origine territoriale (EPCI & Quartiers QPV)")
+            st.subheader("Origine territoriale (EPCI et Quartiers QPV)")
             epci_df = (
                 df_f.groupby("epci", as_index=False)
                 .size()
@@ -446,7 +503,7 @@ with tab_dash:
             fig_epci.update_layout(height=320, margin=dict(l=10, r=10, t=20, b=10))
             st.plotly_chart(fig_epci, use_container_width=True)
 
-        st.subheader(" Exploration détaillée : Natures de demandes & Réponses apportées")
+        st.subheader("Exploration détaillée : Natures de demandes et Solutions apportées")
         d_col1, d_col2 = st.columns(2)
         with d_col1:
             domaines_list = ["Tous les domaines"] + sorted(dem_f["libelle_domaine"].dropna().unique().tolist())
@@ -465,7 +522,7 @@ with tab_dash:
             top_rep = (
                 rep_f.groupby(["libelle_cat_reponse", "libelle_reponse"], as_index=False)
                 .size()
-                .rename(columns={"libelle_cat_reponse": "Catégorie", "libelle_reponse": "Réponse / Orientation", "size": "Occurrences"})
+                .rename(columns={"libelle_cat_reponse": "Catégorie", "libelle_reponse": "Solution / Orientation", "size": "Occurrences"})
                 .sort_values("Occurrences", ascending=False)
                 .head(10)
             )
@@ -474,158 +531,126 @@ with tab_dash:
         st.info("Aucune donnée disponible pour la sélection en cours.")
 
 with tab_saisie:
-    st.subheader("Enregistrer un nouvel entretien")
-    db = get_db()
-    if db.is_https_supabase:
-        modes_ref = {r["code_mode"]: r["libelle_mode"] for r in db.https.select_all("mode_entretien")}
-        durees_ref = {r["code_duree"]: r["libelle_duree"] for r in db.https.select_all("duree")}
-        sexes_ref = {r["code_sexe"]: r["libelle_sexe"] for r in db.https.select_all("sexe")}
-        ages_ref = {r["code_age"]: r["libelle_age"] for r in db.https.select_all("tranche_age")}
-        vp_ref = {r["code_vient_pour"]: r["libelle_vient_pour"] for r in db.https.select_all("vient_pour")}
-        sf_ref = {r["code_sit_fam"]: r["libelle_sit_fam"] for r in db.https.select_all("situation_familiale")}
-        mf_ref = {r["code_modele_fam"]: r["libelle_modele_fam"] for r in db.https.select_all("modele_familial")}
-        prof_ref = {r["code_prof"]: r["libelle_prof"] for r in db.https.select_all("profession")}
-        ress_ref = {r["code_ressource"]: r["libelle_ressource"] for r in db.https.select_all("ressource")}
-        orig_ref = {r["code_origine"]: f"{r['code_origine']} - {r['libelle_origine']}" for r in db.https.select_all("origine_contact", order_by="code_origine.asc")}
-        com_ref = {r["id_commune"]: r["nom_commune"] for r in db.https.select_all("commune", order_by="nom_commune.asc")}
-        quart_ref = {r["id_quartier"]: r["nom_quartier"] for r in db.https.select_all("quartier")}
-        lieu_ref = {r["id_lieu"]: r["nom_lieu"] for r in db.https.select_all("lieu_permanence")}
-        part_ref = {r["id_partenaire"]: r["nom_partenaire"] for r in db.https.select_all("partenaire")}
-        dd_m = {r["code_domaine"]: r["libelle_domaine"] for r in db.https.select_all("domaine_droit")}
-        dem_ref = {
-            r["code_demande"]: f"{r['code_demande']} - {r['libelle_demande']} ({dd_m.get(r.get('code_domaine'), '')})"
-            for r in db.https.select_all("nature_demande", order_by="code_demande.asc")
-        }
-        cr_m = {r["code_cat_reponse"]: r["libelle_cat_reponse"] for r in db.https.select_all("categorie_reponse")}
-        rep_ref = {
-            r["code_reponse"]: f"{r['code_reponse']} - {r['libelle_reponse']} ({cr_m.get(r.get('code_cat_reponse'), '')})"
-            for r in db.https.select_all("type_reponse", order_by="code_reponse.asc")
-        }
-        max_num = int(df_ent["num_fiche_annuel"].max()) + 1 if len(df_ent) > 0 and df_ent["num_fiche_annuel"].notna().any() else 1
-    else:
-        modes_ref = dict(db.fetchall("SELECT code_mode, libelle_mode FROM mode_entretien"))
-        durees_ref = dict(db.fetchall("SELECT code_duree, libelle_duree FROM duree"))
-        sexes_ref = dict(db.fetchall("SELECT code_sexe, libelle_sexe FROM sexe"))
-        ages_ref = dict(db.fetchall("SELECT code_age, libelle_age FROM tranche_age"))
-        vp_ref = dict(db.fetchall("SELECT code_vient_pour, libelle_vient_pour FROM vient_pour"))
-        sf_ref = dict(db.fetchall("SELECT code_sit_fam, libelle_sit_fam FROM situation_familiale"))
-        mf_ref = dict(db.fetchall("SELECT code_modele_fam, libelle_modele_fam FROM modele_familial"))
-        prof_ref = dict(db.fetchall("SELECT code_prof, libelle_prof FROM profession"))
-        ress_ref = dict(db.fetchall("SELECT code_ressource, libelle_ressource FROM ressource"))
-        orig_ref = dict(db.fetchall("SELECT code_origine, code_origine || ' - ' || libelle_origine FROM origine_contact ORDER BY code_origine"))
-        com_ref = dict(db.fetchall("SELECT id_commune, nom_commune FROM commune ORDER BY nom_commune"))
-        quart_ref = dict(db.fetchall("SELECT id_quartier, nom_quartier FROM quartier"))
-        lieu_ref = dict(db.fetchall("SELECT id_lieu, nom_lieu FROM lieu_permanence"))
-        part_ref = dict(db.fetchall("SELECT id_partenaire, nom_partenaire FROM partenaire"))
-        dem_ref = dict(db.fetchall("SELECT nd.code_demande, nd.code_demande || ' - ' || nd.libelle_demande || ' (' || dd.libelle_domaine || ')' FROM nature_demande nd JOIN domaine_droit dd ON nd.code_domaine = dd.code_domaine ORDER BY nd.code_demande"))
-        rep_ref = dict(db.fetchall("SELECT tr.code_reponse, tr.code_reponse || ' - ' || tr.libelle_reponse || ' (' || cr.libelle_cat_reponse || ')' FROM type_reponse tr JOIN categorie_reponse cr ON tr.code_cat_reponse = cr.code_cat_reponse ORDER BY tr.code_reponse"))
-        max_num = db.fetchone("SELECT COALESCE(MAX(num_fiche_annuel), 0) + 1 FROM entretien")[0]
-    db.close()
+    st.subheader("Enregistrer un nouvel entretien (formulaire piloté par la métabase)")
+    mod_maps = meta["mod_maps"]
+    valc_lists = meta["valc_lists"]
+    valc_by_posc = meta["valc_by_posc"]
+    defval_map = meta["defval_map"]
+    enft_min, enft_max = meta["plage_enfant"]
+
+    modes_ref = mod_maps.get(("ENTRETIEN", 3), {})
+    durees_ref = mod_maps.get(("ENTRETIEN", 4), {})
+    sexes_ref = mod_maps.get(("ENTRETIEN", 5), {})
+    ages_ref = mod_maps.get(("ENTRETIEN", 6), {})
+    vp_ref = mod_maps.get(("ENTRETIEN", 7), {})
+    sf_ref = mod_maps.get(("ENTRETIEN", 8), {})
+    mf_ref = mod_maps.get(("ENTRETIEN", 10), {})
+    prof_ref = mod_maps.get(("ENTRETIEN", 11), {})
+    ress_ref = mod_maps.get(("ENTRETIEN", 12), {})
+    orig_ref = mod_maps.get(("ENTRETIEN", 13), {})
+    dem_ref = mod_maps.get(("DEMANDE", 3), {})
+    sol_ref = mod_maps.get(("SOLUTION", 3), {})
+
+    communes_ref = valc_lists.get(("ENTRETIEN", 14), ["Vannes"])
+    partenaires_ref = valc_lists.get(("ENTRETIEN", 15), ["Néant"])
+
+    # Commune par défaut issue de VARIABLE.defval (261 -> Vannes)
+    def_com_pos = defval_map.get(("ENTRETIEN", 14))
+    def_com_lib = valc_by_posc.get(("ENTRETIEN", 14), {}).get(def_com_pos, "Vannes")
+    def_com_idx = communes_ref.index(def_com_lib) if def_com_lib in communes_ref else 0
 
     with st.form("form_nouvel_entretien", clear_on_submit=True):
-        st.markdown("**1. Cadre de l'entretien**")
-        c1, c2, c3, c4, c5 = st.columns(5)
-        f_num = c1.number_input("N° de fiche", min_value=1, value=int(max_num), step=1)
-        f_date = c2.date_input("Date de l'entretien", value=date.today())
-        f_mode = c3.selectbox("Mode d'entretien *", list(modes_ref.keys()), format_func=lambda k: modes_ref[k])
-        f_duree = c4.selectbox("Durée", list(durees_ref.keys()), format_func=lambda k: durees_ref[k])
-        f_lieu = c5.selectbox("Lieu de permanence", list(lieu_ref.keys()), format_func=lambda k: lieu_ref[k])
+        st.markdown("**1. Rubrique Entretien et Partenaire**")
+        c1, c2, c3, c4 = st.columns(4)
+        f_date = c1.date_input("Date de l'entretien", value=date.today())
+        f_mode = c2.selectbox("Mode d'entretien *", list(modes_ref.keys()), format_func=lambda k: f"{k} - {modes_ref[k]}")
+        f_duree = c3.selectbox("Durée", list(durees_ref.keys()), format_func=lambda k: f"{k} - {durees_ref[k]}")
+        f_part = c4.selectbox("Partenaire / Permanence", partenaires_ref)
 
-        st.markdown("**2. Profil de l'usager & Territoire**")
+        st.markdown("**2. Rubrique Usager et Résidence**")
         u1, u2, u3, u4 = st.columns(4)
-        f_sexe = u1.selectbox("Sexe / Type usager", list(sexes_ref.keys()), format_func=lambda k: sexes_ref[k])
-        f_age = u2.selectbox("Tranche d'âge", list(ages_ref.keys()), index=2, format_func=lambda k: ages_ref[k])
-        f_vp = u3.selectbox("Vient pour", list(vp_ref.keys()), format_func=lambda k: vp_ref[k])
-        f_com = u4.selectbox(
-            "Commune de domicile",
-            list(com_ref.keys()),
-            index=list(com_ref.values()).index("Vannes") if "Vannes" in com_ref.values() else 0,
-            format_func=lambda k: com_ref[k],
-        )
+        f_sexe = u1.selectbox("Sexe / Type usager", list(sexes_ref.keys()), format_func=lambda k: f"{k} - {sexes_ref[k]}")
+        age_keys = [None] + list(ages_ref.keys())
+        f_age = u2.selectbox("Tranche d'âge", age_keys, index=3 if len(age_keys) > 3 else 0, format_func=lambda k: "Non renseigné" if k is None else f"{k} - {ages_ref[k]}")
+        vp_keys = [None] + list(vp_ref.keys())
+        f_vp = u3.selectbox("Vient pour", vp_keys, index=1 if len(vp_keys) > 1 else 0, format_func=lambda k: "Non renseigné" if k is None else f"{k} - {vp_ref[k]}")
+        f_com = u4.selectbox("Commune ou Quartier QPV", communes_ref, index=def_com_idx)
 
         u5, u6, u7, u8 = st.columns(4)
-        quart_choices = [None] + list(quart_ref.keys())
-        f_quart = u5.selectbox("Quartier QPV (si Vannes)", quart_choices, format_func=lambda k: "Aucun / Hors QPV" if k is None else quart_ref[k])
-        f_sf = u6.selectbox("Situation familiale", list(sf_ref.keys()), format_func=lambda k: sf_ref[k])
-        f_enfts = u7.number_input("Nb enfants à charge", min_value=0, max_value=15, value=0, step=1)
-        f_mf = u8.selectbox("Modèle familial", list(mf_ref.keys()), index=3, format_func=lambda k: mf_ref[k])
+        f_sf = u5.selectbox("Situation familiale", list(sf_ref.keys()), format_func=lambda k: f"{k} - {sf_ref[k]}")
+        f_enfts = u6.number_input(f"Nombre d'enfants à charge ({enft_min} à {enft_max})", min_value=enft_min, max_value=enft_max, value=0, step=1)
+        mf_keys = [None] + list(mf_ref.keys())
+        f_mf = u7.selectbox("Modèle familial", mf_keys, format_func=lambda k: "Non applicable / Sans enfant" if k is None else f"{k} - {mf_ref[k]}")
+        f_prof = u8.selectbox("Profession", list(prof_ref.keys()), index=5 if len(prof_ref) > 5 else 0, format_func=lambda k: f"{k} - {prof_ref[k]}")
 
-        u9, u10, u11, u12 = st.columns(4)
-        f_prof = u9.selectbox("Profession", list(prof_ref.keys()), index=5, format_func=lambda k: prof_ref[k])
-        f_ress = u10.selectbox("Ressource principale", list(ress_ref.keys()), format_func=lambda k: ress_ref[k])
-        f_orig = u11.selectbox("Repérage du dispositif (Origine)", list(orig_ref.keys()), format_func=lambda k: orig_ref[k])
-        part_choices = [None] + list(part_ref.keys())
-        f_part = u12.selectbox("Partenaire présent (optionnel)", part_choices, format_func=lambda k: "Aucun (Juriste Point Justice)" if k is None else part_ref[k])
+        u9, u10 = st.columns(2)
+        f_ress = u9.selectbox("Ressource principale", list(ress_ref.keys()), format_func=lambda k: f"{k} - {ress_ref[k]}")
+        orig_keys = [None] + list(orig_ref.keys())
+        f_orig = u10.selectbox("Repérage du dispositif (Origine)", orig_keys, index=1 if len(orig_keys) > 1 else 0, format_func=lambda k: "Non renseigné" if k is None else f"{k} - {orig_ref[k]}")
 
-        st.markdown("**3. Nature(s) de la demande & Réponse(s) apportée(s)**")
+        st.markdown("**3. Rubriques Demande et Solution**")
         d_sel1, d_sel2 = st.columns(2)
+        default_dem = ["1b"] if "1b" in dem_ref else list(dem_ref.keys())[:1]
+        default_sol = ["1"] if "1" in sol_ref else list(sol_ref.keys())[:1]
         f_dems = d_sel1.multiselect(
             "Demande(s) par ordre de priorité *",
             list(dem_ref.keys()),
-            default=["1b"],
-            format_func=lambda k: dem_ref[k],
+            default=default_dem,
+            format_func=lambda k: f"{k} - {dem_ref[k]}",
         )
-        f_reps = d_sel2.multiselect(
-            "Réponse(s) / Orientation(s) apportée(s) *",
-            list(rep_ref.keys()),
-            default=["1"],
-            format_func=lambda k: rep_ref[k],
+        f_sols = d_sel2.multiselect(
+            "Solution(s) / Orientation(s) apportée(s) *",
+            list(sol_ref.keys()),
+            default=default_sol,
+            format_func=lambda k: f"{k} - {sol_ref[k]}",
         )
 
-        submitted = st.form_submit_button("✅ Enregistrer l'entretien", type="primary")
+        submitted = st.form_submit_button("Enregistrer l'entretien", type="primary")
         if submitted:
-            if not f_dems or not f_reps:
-                st.error("Veuillez sélectionner au moins une demande et une réponse.")
+            if not f_dems or not f_sols:
+                st.error("Veuillez sélectionner au moins une demande et une solution.")
             else:
-                db = get_db()
-                payload = {
-                    "num_fiche_annuel": int(f_num),
-                    "date_entretien": f_date.isoformat(),
-                    "annee": f_date.year,
-                    "mois": f_date.month,
-                    "date_estimee": 0,
-                    "nb_enfants_charge": int(f_enfts),
-                    "code_mode": f_mode,
-                    "code_duree": f_duree,
-                    "code_sexe": f_sexe,
-                    "code_age": f_age,
-                    "code_vient_pour": f_vp,
-                    "code_sit_fam": f_sf,
-                    "code_modele_fam": f_mf,
-                    "code_prof": f_prof,
-                    "code_ressource": f_ress,
-                    "code_origine": f_orig,
-                    "id_commune": f_com,
-                    "id_quartier": f_quart,
-                    "id_lieu": f_lieu,
-                    "id_partenaire": f_part,
-                }
-                if db.is_https_supabase:
-                    new_id = db.https.insert_one_returning("entretien", payload, "id_entretien")
-                    db.https.insert_many("concerner", [{"id_entretien": new_id, "code_demande": cd, "ordre_demande": i} for i, cd in enumerate(f_dems, 1)])
-                    db.https.insert_many("apporter", [{"id_entretien": new_id, "code_reponse": cr, "ordre_reponse": i} for i, cr in enumerate(f_reps, 1)])
-                else:
-                    new_id = db.insert_returning_id("""
-                        INSERT INTO entretien (
-                            num_fiche_annuel, date_entretien, annee, mois, date_estimee, nb_enfants_charge,
-                            code_mode, code_duree, code_sexe, code_age, code_vient_pour,
-                            code_sit_fam, code_modele_fam, code_prof, code_ressource, code_origine,
-                            id_commune, id_quartier, id_lieu, id_partenaire
-                        ) VALUES (?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id_entretien
-                    """, (
-                        int(f_num), f_date.isoformat(), f_date.year, f_date.month, int(f_enfts),
-                        f_mode, f_duree, f_sexe, f_age, f_vp,
-                        f_sf, f_mf, f_prof, f_ress, f_orig,
-                        f_com, f_quart, f_lieu, f_part
-                    ))
-                    for idx_d, code_d in enumerate(f_dems, 1):
-                        db.execute("INSERT INTO concerner VALUES (?,?,?)", (new_id, code_d, idx_d))
-                    for idx_r, code_r in enumerate(f_reps, 1):
-                        db.execute("INSERT INTO apporter VALUES (?,?,?)", (new_id, code_r, idx_r))
-                    db.commit()
+                db = UniversalDB(CLIENT_DB_URL)
+                new_num = db.insert_returning_id(
+                    """
+                    INSERT INTO entretien (
+                        date_ent, mode, duree, sexe, age, vient_pr,
+                        sit_fam, enfant, modele_fam, profession, ress,
+                        origine, commune, partenaire
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING num
+                    """,
+                    (
+                        f_date.isoformat(),
+                        int(f_mode),
+                        int(f_duree),
+                        int(f_sexe),
+                        int(f_age) if f_age is not None else None,
+                        int(f_vp) if f_vp is not None else None,
+                        f_sf,
+                        int(f_enfts),
+                        int(f_mf) if f_mf is not None else None,
+                        int(f_prof),
+                        int(f_ress),
+                        f_orig,
+                        f_com,
+                        f_part,
+                    ),
+                )
+                new_num_int = int(new_num)
+                db.bulk_insert(
+                    "demande",
+                    ["num", "pos", "nature"],
+                    [(new_num_int, idx_d, code_d) for idx_d, code_d in enumerate(f_dems, 1)],
+                )
+                db.bulk_insert(
+                    "solution",
+                    ["num", "pos", "nature"],
+                    [(new_num_int, idx_s, code_s) for idx_s, code_s in enumerate(f_sols, 1)],
+                )
+                db.commit()
                 db.close()
                 st.cache_data.clear()
-                st.success(f"Entretien n°{f_num} enregistré.")
+                st.success(f"Entretien n°{new_num_int} enregistré en base.")
                 st.rerun()
 
 with tab_afc:
@@ -637,7 +662,7 @@ with tab_afc:
             "age": "Tranche d'âge de l'usager",
             "ressource": "Type de ressource principale",
             "profession": "Catégorie socioprofessionnelle",
-            "epci": "Territoire (EPCI)",
+            "epci": "Territoire (EPCI / Agglomération)",
         }[x],
     )
 
@@ -679,7 +704,7 @@ with tab_afc:
             fig_afc.add_hline(y=0, line_dash="dash", line_color="grey", opacity=0.5)
             fig_afc.add_vline(x=0, line_dash="dash", line_color="grey", opacity=0.5)
             fig_afc.update_layout(
-                title=f"Plan factoriel AFC (Axes 1 & 2 = {inertia[0]+inertia[1]:.1f}% de l'inertie totale)",
+                title=f"Plan factoriel AFC (Axes 1 et 2 = {inertia[0]+inertia[1]:.1f}% de l'inertie totale)",
                 xaxis_title=f"Axe 1 ({inertia[0]:.1f}%)",
                 yaxis_title=f"Axe 2 ({inertia[1]:.1f}%)",
                 height=520,
@@ -699,7 +724,7 @@ with tab_export:
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_f.to_excel(writer, sheet_name="Entretiens", index=False)
         dem_f.to_excel(writer, sheet_name="Demandes", index=False)
-        rep_f.to_excel(writer, sheet_name="Reponses", index=False)
+        rep_f.to_excel(writer, sheet_name="Solutions", index=False)
         if len(dem_f) > 0:
             (
                 dem_f.groupby("libelle_domaine", as_index=False)
@@ -716,7 +741,7 @@ with tab_export:
             )
 
     st.download_button(
-        label=" Télécharger l'export Excel (.xlsx)",
+        label="Télécharger l'export Excel (.xlsx)",
         data=output.getvalue(),
         file_name="Bilan_Maison_du_Droit_Vannes.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -727,7 +752,7 @@ with tab_export:
         st.dataframe(df_f.head(50), use_container_width=True, hide_index=True)
 
 with tab_qualite:
-    st.subheader("️ Journal d'audit ETL : Valeurs atypiques détectées")
+    st.subheader("Journal d'audit ETL : Valeurs atypiques détectées")
     if len(df_anom) > 0:
         a1, a2 = st.columns(2)
         with a1:
@@ -749,7 +774,7 @@ with tab_qualite:
 
         csv_bytes = df_anom.to_csv(sep=";", index=False).encode("utf-8-sig")
         st.download_button(
-            label=" Télécharger le suivi des valeurs atypiques (.csv)",
+            label="Télécharger le suivi des valeurs atypiques (.csv)",
             data=csv_bytes,
             file_name="valeurs_atypiques_a_verifier.csv",
             mime="text/csv",
