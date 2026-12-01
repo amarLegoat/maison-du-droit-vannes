@@ -1,19 +1,68 @@
-# Solution Décisionnelle Open Source & Cloud — Maison du Droit de Vannes (SAÉ 5.VCOD.01)
+# Solution Décisionnelle Open Source & Cloud — Maison du Droit de Vannes
 
-## Architecture recommandée pour le client (100 % gratuite, open-source, multi-postes simultané & durable)
-1. **Base de données SGBDR Client-Serveur :** **PostgreSQL** (open-source, verrouillage au niveau ligne permettant la saisie simultanée sur les 2 ordinateurs sans conflit Dropbox) hébergée gratuitement sur **Supabase** (500 Mo gratuits permanents, sauvegardes quotidiennes automatiques, pas d'effacement l'été) ou **Alwaysdata** (hébergeur français).
-2. **Application Web (Saisie + ETL + Dataviz + AFC + Export Excel) :** **Python / Streamlit** (open-source) déployée gratuitement sur **Streamlit Community Cloud** (sur un compte GitHub appartenant à l'association pour garantir la pérennité après le projet) ou sur **Alwaysdata**.
-3. **Compatibilité locale / POC IUT :** Si aucune URL `DATABASE_URL` PostgreSQL n'est fournie, le code bascule automatiquement sur SQLite local (`maison_droit.db`).
+**Développeurs :**
+- Mohamed Amar Razzaki | BUT 3 Science des Données (VCOD)
+- Nathan Le Bolloch | BUT 3 Science des Données (VCOD)
 
-## Déploiement Cloud Gratuit (10 minutes)
-1. Créer un projet gratuit sur **Supabase** (ou **Neon.tech** / **Alwaysdata**) et copier l'URI PostgreSQL (`postgresql://postgres:...@...:5432/postgres`).
-2. Pousser ce dossier sur un dépôt GitHub de l'association.
-3. Déployer `app.py` sur **Streamlit Community Cloud** en ajoutant `DATABASE_URL = "postgresql://..."` dans *Settings -> Secrets*.
-4. Importer le fichier Excel 2024 depuis l'onglet **📂 Pipeline ETL & Import Excel** de l'application web.
+**Application en ligne :** [Accéder à l'application Maison du Droit de Vannes](https://maison-du-droit-vannes-lqzmemrlkztd4t4rpcbz7m.streamlit.app/)
 
-## Lancement local (IUT / hors-ligne)
-```bash
-pip install -r requirements.txt
-python etl_pipeline.py "24 12 Mais.Droit STATS 2024.xlsx"
-streamlit run app.py
-```
+---
+
+## Architecture pour le client
+
+### 1. Base de données SGBDR Client-Serveur
+- **Moteur :** PostgreSQL hébergé sur [Neon](https://console.neon.tech/) (offre gratuite)
+- **Nom de la base :** `neondb`
+- **Structure :**
+  - **Données d'activité :** `entretien`, `demande`, `solution`
+  - **Métabase dynamique :** `rubrique`, `variable`, `modalite`, `valeurs_c`, `plage`
+  - **Référentiel géographique :** `agglo`, `commune`, `quartier`
+  - **Qualité des données :** `anomalie_import`
+
+### 2. Application Web Client
+- **Technologies :** Python, Streamlit etc
+- **Hébergement :** déploiement gratuit sur **Streamlit Community Cloud**
+- **URL de production :** `https://maison-du-droit-vannes-lqzmemrlkztd4t4rpcbz7m.streamlit.app/`
+
+---
+
+## Fonctionnalités et onglets de l'application
+
+### Barre latérale — Filtres d'analyse
+Accessible en permanence sur la gauche de l'écran, elle met à jour dynamiquement l'ensemble des indicateurs, graphiques et exports :
+- **Année(s)** d'exercice
+- **Bilans prédéfinis (Financeurs) :** Tous les entretiens, Quartiers Prioritaires (QPV), Jeunes (-25 ans), Public CAF (familles avec enfant), Ville de Vannes, Permanences et Territoires AQTA / Questembert Communauté
+- **Filtres combinables :** Territoire (EPCI / Agglomération), Lieu de permanence, Mode d'entretien et Mois
+
+### 1. Tableau de bord dataviz
+Synthèse de l'activité de la Maison du Droit :
+- **Indicateurs clés (KPI) :** nombre d'entretiens qualifiés (4 095 sur 2024), volume de demandes enregistrées (5 405, soit 1,32 demande par entretien), part des femmes (62,2 %) et part du public résidant en QPV (11,8 %).
+- **Visualisations interactives :** évolution mensuelle empilée par mode d'entretien, répartition par domaine de droit, profil sociodémographique (tranches d'âge et principales ressources) et répartition territoriale par EPCI.
+- **Exploration détaillée :** tableaux dynamiques des natures de demandes (filtrables par domaine) et des solutions / orientations apportées.
+
+### 2. Saisie entretien
+Formulaire de saisie quotidienne directement piloté par la métabase PostgreSQL (`MODALITE`, `VALEURS_C`, `PLAGE`, `VARIABLE`) :
+- Listes déroulantes normalisées avec valeur par défaut (`Vannes`) et contrôle des bornes numériques (0 à 13 enfants).
+- Saisie multi-demandes et multi-solutions par ordre de priorité, avec enregistrement immédiat dans `entretien`, `demande` et `solution`.
+
+### 3. Profils des appelants (AFC)
+Module d'Analyse Factorielle des Correspondances permettant d'identifier les associations entre les **domaines de droit** et le profil des usagers :
+- Choix de la variable de croisement : tranche d'âge, ressource principale, catégorie socioprofessionnelle ou territoire (EPCI).
+- Projection interactive sur le premier plan factoriel avec part d'inertie expliquée et affichage du tableau de contingence associé.
+
+### 4. Export Excel
+Export instantané au format `.xlsx` correspondant exactement aux filtres actifs, structuré en plusieurs onglets (`Entretiens`, `Demandes`, `Solutions`, `Synthese_Domaines`, `Synthese_Territoires`), accompagné d'un aperçu des données.
+
+### 5. Journal d'audit ETL
+Suivi transparent de la qualité des données issues des fichiers Excel historiques :
+- Synthèse des valeurs atypiques consignées.
+- Filtrage par champ avec localisation précise (onglet mensuel, cellule Excel, numéro de fiche) et téléchargement du rapport au format `.csv`.
+
+---
+
+## Lancement en local
+
+1. Ouvrir **PowerShell** dans le dossier du projet.
+2. Installer les dépendances listées dans `requirements.txt` :
+   ```powershell
+   pip install -r requirements.txt

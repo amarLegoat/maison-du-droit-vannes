@@ -1,11 +1,7 @@
-﻿# Secrets et cles API
+﻿__pycache__/
+*.pyc
 .streamlit/secrets.toml
-secrets.toml
-
-# Fichiers generes par l'execution / cache Python
-__pycache__/
-*.py[cod]
+*.db
+*.xlsx
+anomalies_lignes_bizarres_*.csv
 outputs/
-maison_droit.db
-anomalies_lignes_bizarres*.csv
-Rapport_Qualite_ETL.xlsx
