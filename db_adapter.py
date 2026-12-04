@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import sqlite3
 import urllib.error
 import urllib.parse
@@ -9,59 +8,52 @@ import pandas as pd
 
 
 def resolve_db_url(explicit_url=None):
-    """Résout la cible BDD : argument > variable d'env DATABASE_URL / SUPABASE_URL > SQLite local."""
+    """Récupère l'URL de la base : argument > variable DATABASE_URL > SQLite local."""
     if explicit_url and str(explicit_url).strip():
         return str(explicit_url).strip()
     env_url = os.environ.get("DATABASE_URL", "").strip()
     if env_url:
         return env_url
-    supa_url = os.environ.get("SUPABASE_URL", "").strip()
-    if supa_url:
-        return supa_url
     return "sqlite:///maison_droit.db"
 
 
-def resolve_supabase_key(explicit_key=None):
-    if explicit_key and str(explicit_key).strip():
-        return str(explicit_key).strip()
-    for var_name in ("SUPABASE_KEY", "SUPABASE_ANON_KEY", "SUPABASE_PUBLISHABLE_KEY"):
-        val = os.environ.get(var_name, "").strip()
-        if val:
-            return val
-    return ""
-
-
 class NeonHttpsBackend:
-    """
-    Client SQL léger passant par l'API HTTPS native de Neon (port 443) :
-    contourne le blocage du port PostgreSQL 5432 sur le réseau de l'IUT.
-    """
+    """Client SQL passant par l'API HTTPS de Neon (port 443) si le port 5432 est bloqué."""
 
-    def __init__(self, db_url: str):
+    def __init__(self, db_url):
         self.db_url = db_url
-        parsed = urllib.parse.urlparse(db_url)
-        if not parsed.hostname:
-            raise ValueError("URL PostgreSQL Neon invalide (hôte manquant).")
-        self.endpoint = f"https://{parsed.hostname}/sql"
+        hote = urllib.parse.urlparse(db_url).hostname
+        if not hote:
+            raise ValueError("URL PostgreSQL Neon invalide.")
+        self.endpoint = f"https://{hote}/sql"
 
-    @staticmethod
-    def _to_dollar_params(sql: str) -> str:
-        idx = 0
-        def _repl(_):
-            nonlocal idx
-            idx += 1
-            return f"${idx}"
-        return re.sub(r"\?|%s", _repl, sql)
+    def _convertir_parametres(self, sql):
+        """Convertit les marqueurs '?' ou '%s' en '$1, $2, ...' pour Neon HTTPS."""
+        compteur = 0
+        resultat = []
+        i = 0
+        while i < len(sql):
+            if sql[i] == "?":
+                compteur += 1
+                resultat.append(f"${compteur}")
+                i += 1
+            elif sql[i:i + 2] == "%s":
+                compteur += 1
+                resultat.append(f"${compteur}")
+                i += 2
+            else:
+                resultat.append(sql[i])
+                i += 1
+        return "".join(resultat)
 
-    def query(self, sql: str, params=None):
-        q = self._to_dollar_params(sql)
-        payload = {"query": q}
+    def query(self, sql, params=None):
+        corps = {"query": self._convertir_parametres(sql)}
         if params is not None:
-            payload["params"] = [None if p is None else p for p in params]
-        data = json.dumps(payload, default=str).encode("utf-8")
+            corps["params"] = list(params)
+
         req = urllib.request.Request(
             self.endpoint,
-            data=data,
+            data=json.dumps(corps, default=str).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "Neon-Connection-String": self.db_url,
@@ -71,160 +63,158 @@ class NeonHttpsBackend:
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Erreur Neon HTTPS ({exc.code}) : {err_body}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Erreur réseau Neon HTTPS : {exc.reason}") from exc
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Erreur Neon HTTPS ({e.code}) : {detail}") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"Erreur réseau Neon HTTPS : {e.reason}") from e
 
-        fields = [f["name"] for f in res.get("fields", [])]
-        rows = [tuple(r) for r in res.get("rows", [])]
-        return fields, rows
+        colonnes = [f["name"] for f in data.get("fields", [])]
+        lignes = [tuple(r) for r in data.get("rows", [])]
+        return colonnes, lignes
 
 
 class UniversalDB:
     """
-    Adaptateur universel :
-    1) PostgreSQL direct (postgresql://...) -> port 5432 (Streamlit Cloud / réseau ouvert)
-    2) Repli automatique Neon HTTPS SQL (port 443) si le port 5432 est bloqué (réseau IUT)
-    3) SQLite local (sqlite:///maison_droit.db) -> hors-ligne
+    Adaptateur de connexion BDD à 3 niveaux :
+    1) PostgreSQL direct (port 5432) -> Streamlit Cloud / réseau ouvert
+    2) Repli automatique Neon HTTPS (port 443) -> réseau filtré (IUT)
+    3) SQLite local -> mode hors-ligne
     """
 
-    def __init__(self, db_url=None, supabase_key=None):
+    def __init__(self, db_url=None):
         self.db_url = resolve_db_url(db_url)
         if self.db_url.startswith("postgres://"):
             self.db_url = "postgresql://" + self.db_url[len("postgres://"):]
 
-        self.is_https_supabase = self.db_url.startswith("https://")
         self.is_postgres = self.db_url.startswith("postgresql://")
         self.is_neon_https = False
         self.neon_https = None
-        self.https = None
         self.conn = None
 
-        if self.is_https_supabase:
-            raise RuntimeError("Le mode Supabase HTTPS n'est plus utilisé. Renseignez DATABASE_URL (Neon).")
-        elif self.is_postgres:
+        if self.is_postgres:
             try:
                 import psycopg2
                 self.conn = psycopg2.connect(self.db_url, connect_timeout=4)
                 self.conn.autocommit = False
             except Exception:
+                # Si le port 5432 ne répond pas sur Neon, on bascule sur le port 443
                 if "neon.tech" in self.db_url:
                     self.neon_https = NeonHttpsBackend(self.db_url)
                     self.is_neon_https = True
                 else:
                     raise
         else:
-            path = self.db_url.replace("sqlite:///", "") if self.db_url.startswith("sqlite:///") else self.db_url
-            self.sqlite_path = path
-            self.conn = sqlite3.connect(path, check_same_thread=False)
+            chemin = self.db_url.replace("sqlite:///", "")
+            self.conn = sqlite3.connect(chemin, check_same_thread=False)
             self.conn.execute("PRAGMA foreign_keys = ON;")
 
-    def _adapt_sql(self, sql):
+    def _sql(self, requete):
         if self.is_postgres and not self.is_neon_https:
-            return sql.replace("?", "%s")
-        return sql
+            return requete.replace("?", "%s")
+        return requete
 
     def execute(self, sql, params=None):
         if self.is_neon_https:
             return self.neon_https.query(sql, params)
         cur = self.conn.cursor()
-        q = self._adapt_sql(sql)
-        cur.execute(q, params) if params is not None else cur.execute(q)
+        if params is not None:
+            cur.execute(self._sql(sql), params)
+        else:
+            cur.execute(self._sql(sql))
         return cur
 
-    def executemany(self, sql, seq_params):
-        if not seq_params:
+    def executemany(self, sql, liste_params):
+        if not liste_params:
             return
         if self.is_neon_https:
-            for p in seq_params:
+            for p in liste_params:
                 self.neon_https.query(sql, p)
             return
         cur = self.conn.cursor()
-        cur.executemany(self._adapt_sql(sql), seq_params)
+        cur.executemany(self._sql(sql), liste_params)
         return cur
 
     def fetchone(self, sql, params=None):
         if self.is_neon_https:
-            _, rows = self.neon_https.query(sql, params)
-            return rows[0] if rows else None
-        cur = self.execute(sql, params)
-        return cur.fetchone()
+            _, lignes = self.neon_https.query(sql, params)
+            return lignes[0] if lignes else None
+        return self.execute(sql, params).fetchone()
 
     def fetchall(self, sql, params=None):
         if self.is_neon_https:
-            _, rows = self.neon_https.query(sql, params)
-            return rows
-        cur = self.execute(sql, params)
-        return cur.fetchall()
+            _, lignes = self.neon_https.query(sql, params)
+            return lignes
+        return self.execute(sql, params).fetchall()
 
-    def insert_returning_id(self, sql_with_returning, params):
-        row = self.fetchone(sql_with_returning, params)
-        return row[0] if row else None
+    def insert_returning_id(self, sql_returning, params):
+        ligne = self.fetchone(sql_returning, params)
+        return ligne[0] if ligne else None
 
-    def bulk_insert(self, table: str, cols: list, rows: list, returning: str = None, chunk_size: int = 200):
-        """Insertion rapide par lots compatible PostgreSQL direct, Neon HTTPS (443) et SQLite."""
+    def bulk_insert(self, table, cols, rows, returning=None, chunk_size=200):
+        """Insère plusieurs lignes par paquets (compatible 5432, 443 et SQLite)."""
         if not rows:
             return []
+
         col_str = ", ".join(cols)
-        ret_clause = f" RETURNING {returning}" if returning else ""
-        results = []
+        ret_sql = f" RETURNING {returning}" if returning else ""
+        ids_retournes = []
 
         if self.is_neon_https:
-            ncols = len(cols)
+            nb_cols = len(cols)
             for i in range(0, len(rows), chunk_size):
-                chunk = rows[i:i + chunk_size]
-                placeholders = []
-                flat_params = []
-                for r_idx, row in enumerate(chunk):
-                    base = r_idx * ncols
-                    ph = ", ".join(f"${base + c_idx + 1}" for c_idx in range(ncols))
-                    placeholders.append(f"({ph})")
-                    flat_params.extend(row)
-                sql = f"INSERT INTO {table} ({col_str}) VALUES {', '.join(placeholders)}{ret_clause}"
-                _, res_rows = self.neon_https.query(sql, flat_params)
+                paquet = rows[i:i + chunk_size]
+                groupes = []
+                params_plats = []
+                for idx_ligne, ligne in enumerate(paquet):
+                    debut = idx_ligne * nb_cols
+                    marqueurs = ", ".join(f"${debut + j + 1}" for j in range(nb_cols))
+                    groupes.append(f"({marqueurs})")
+                    params_plats.extend(ligne)
+
+                sql = f"INSERT INTO {table} ({col_str}) VALUES {', '.join(groupes)}{ret_sql}"
+                _, res = self.neon_https.query(sql, params_plats)
                 if returning:
-                    results.extend([r[0] for r in res_rows])
-            return results
+                    ids_retournes.extend(r[0] for r in res)
+            return ids_retournes
 
         if self.is_postgres:
             from psycopg2.extras import execute_values
             cur = self.conn.cursor()
             for i in range(0, len(rows), chunk_size):
-                chunk = rows[i:i + chunk_size]
+                paquet = rows[i:i + chunk_size]
                 res = execute_values(
                     cur,
-                    f"INSERT INTO {table} ({col_str}) VALUES %s{ret_clause}",
-                    chunk,
+                    f"INSERT INTO {table} ({col_str}) VALUES %s{ret_sql}",
+                    paquet,
                     fetch=bool(returning),
                 )
                 if returning:
-                    results.extend([r[0] for r in res])
-            return results
+                    ids_retournes.extend(r[0] for r in res)
+            return ids_retournes
 
-        # SQLite
-        ph = ", ".join(["?"] * len(cols))
-        sql = f"INSERT INTO {table} ({col_str}) VALUES ({ph}){ret_clause}"
+        # Cas SQLite
+        marqueurs = ", ".join(["?"] * len(cols))
+        sql = f"INSERT INTO {table} ({col_str}) VALUES ({marqueurs}){ret_sql}"
         if returning:
-            for row in rows:
-                results.append(self.insert_returning_id(sql, row))
+            for ligne in rows:
+                ids_retournes.append(self.insert_returning_id(sql, ligne))
         else:
             self.executemany(sql, rows)
-        return results
+        return ids_retournes
 
     def read_df(self, sql, params=None):
+        """Exécute une requête SELECT et retourne directement un DataFrame Pandas."""
         if self.is_neon_https:
-            fields, rows = self.neon_https.query(sql, params)
-            return pd.DataFrame(rows, columns=fields)
-        q = self._adapt_sql(sql)
+            colonnes, lignes = self.neon_https.query(sql, params)
+            return pd.DataFrame(lignes, columns=colonnes)
         if self.is_postgres:
             cur = self.conn.cursor()
-            cur.execute(q, params or ())
-            cols = [desc[0] for desc in cur.description]
-            return pd.DataFrame(cur.fetchall(), columns=cols)
-        return pd.read_sql_query(q, self.conn, params=params)
+            cur.execute(self._sql(sql), params or ())
+            colonnes = [desc[0] for desc in cur.description]
+            return pd.DataFrame(cur.fetchall(), columns=colonnes)
+        return pd.read_sql_query(sql, self.conn, params=params)
 
     def commit(self):
         if self.conn is not None:

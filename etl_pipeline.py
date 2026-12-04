@@ -9,17 +9,17 @@ from openpyxl.utils import get_column_letter
 
 from db_adapter import UniversalDB, resolve_db_url
 
-RULES_PATH = "regles_nettoyage.json"
-AUDIT_XLSX_PATH = "Rapport_Qualite_ETL.xlsx"
+FICHIER_REGLES = "regles_nettoyage.json"
+FICHIER_AUDIT_EXCEL = "Rapport_Qualite_ETL.xlsx"
 
-CONTEXT_COLS = [
+COLONNES_CONTEXTE = [
     'N°', 'Mode', 'Durée', 'Sexe', 'Age', 'Vient pr', 'Sit° Fam', 'Enfts',
     'Modèle fam.', 'Prof°', 'Ress. 1', 'Dem.1', 'Dem.2', 'Dem.3',
     'Sol.1', 'Sol.2', 'Sol.3', 'Origine', 'Domicile', 'Partenaire'
 ]
 
-# Correspondances vers les libellés exacts de VALEURS_C (TAB='ENTRETIEN', POS=14)
-QPV_MAPPING = {
+# Correspondances exactes vers les libellés de VALEURS_C (communes / QPV / hors 56)
+MAPPING_QPV = {
     "vannes m": "Vannes Ménimur",
     "vannes ménimur": "Vannes Ménimur",
     "vannes menimur": "Vannes Ménimur",
@@ -35,7 +35,7 @@ QPV_MAPPING = {
     "gumenen": "Auray Gumenen Goaner-Parco Pointer",
 }
 
-HORS_56_MAPPING = {
+MAPPING_HORS_56 = {
     "22": "HORS 56 Cotes d'Armor",
     "cotes d'armor": "HORS 56 Cotes d'Armor",
     "côtes d'armor": "HORS 56 Cotes d'Armor",
@@ -60,7 +60,7 @@ HORS_56_MAPPING = {
     "autres departements": "HORS 56 Autres départements",
 }
 
-ANOMALIE_TABLE_PG = """
+SQL_TABLE_ANOMALIE = """
 CREATE TABLE IF NOT EXISTS anomalie_import (
     id_anomalie SERIAL PRIMARY KEY,
     annee INTEGER,
@@ -77,23 +77,32 @@ CREATE TABLE IF NOT EXISTS anomalie_import (
 );
 """
 
-ANOMALIE_TABLE_SQLITE = ANOMALIE_TABLE_PG.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+
+def normaliser_nom_commune(texte):
+    """Normalise un nom de commune (sans accents, minuscules, Saint -> St) pour le rapprochement."""
+    sans_accents = unicodedata.normalize("NFKD", texte.strip().lower())
+    sans_accents = "".join(car for car in sans_accents if not unicodedata.combining(car))
+    sans_accents = re.sub(r"^sainte[\s\-]+", "ste-", sans_accents)
+    sans_accents = re.sub(r"^saint[\s\-]+", "st-", sans_accents)
+    return re.sub(r"[\s\-']+", " ", sans_accents).strip()
 
 
-def _norm_key(text: str) -> str:
-    """Clé tolérante (minuscules, sans accents, Saint -> St) pour rapprocher les communes."""
-    s = unicodedata.normalize("NFKD", text.strip().lower())
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = re.sub(r"^sainte[\s\-]+", "ste-", s)
-    s = re.sub(r"^saint[\s\-]+", "st-", s)
-    s = re.sub(r"[\s\-']+", " ", s).strip()
-    return s
+def nettoyer_cellule(valeur):
+    """Nettoie une cellule Excel brute (ex: 1.0 -> '1')."""
+    if pd.isna(valeur):
+        return None
+    texte = str(valeur).strip()
+    if not texte:
+        return None
+    if re.fullmatch(r"\d+\.0+", texte):
+        texte = texte.split(".")[0]
+    return texte
 
 
-def load_rules(rules_path=RULES_PATH):
-    if os.path.exists(rules_path):
-        with open(rules_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+def charger_regles(chemin=FICHIER_REGLES):
+    if os.path.exists(chemin):
+        with open(chemin, "r", encoding="utf-8") as fichier:
+            return json.load(fichier)
     return {
         "normalisation_orthographe_communes": {},
         "departements_hors_56": {},
@@ -101,488 +110,354 @@ def load_rules(rules_path=RULES_PATH):
     }
 
 
-def _clean_code(val):
-    """Nettoie une valeur Excel brute (ex: 1.0 -> '1', ' 2a ' -> '2a')."""
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return None
-    s = str(val).strip()
-    if not s:
-        return None
-    if re.fullmatch(r"\d+\.0+", s):
-        s = s.split(".")[0]
-    return s
-
-
-def _ensure_audit_table(db: UniversalDB):
-    if db.is_postgres:
-        db.execute(ANOMALIE_TABLE_PG)
-    else:
-        db.execute(ANOMALIE_TABLE_SQLITE)
-    db.commit()
-
-
-def _load_metabase_referentials(db: UniversalDB):
-    """Lit les codes et valeurs autorisés directement depuis la métabase de M. Dubois."""
-    mod_rows = db.fetchall("SELECT UPPER(tab), pos, TRIM(code) FROM modalite")
+def charger_referentiels_bdd(db):
+    """Lit les codes et plages autorisés dans la métabase (MODALITE, VALEURS_C, PLAGE)."""
     modalites = {}
-    for tab, pos, code in mod_rows:
-        modalites.setdefault((tab, int(pos)), set()).add(code)
+    for table, pos, code in db.fetchall("SELECT UPPER(tab), pos, TRIM(code) FROM modalite"):
+        modalites.setdefault((table, int(pos)), set()).add(code)
 
-    valc_rows = db.fetchall("SELECT UPPER(tab), pos, TRIM(lib) FROM valeurs_c")
-    valeurs_c = {}
-    for tab, pos, lib in valc_rows:
-        valeurs_c.setdefault((tab, int(pos)), []).append(lib)
+    valeurs_chaines = {}
+    for table, pos, libelle in db.fetchall("SELECT UPPER(tab), pos, TRIM(lib) FROM valeurs_c"):
+        valeurs_chaines.setdefault((table, int(pos)), []).append(libelle)
 
-    plage_row = db.fetchone("SELECT val_min, val_max FROM plage WHERE UPPER(tab) = 'ENTRETIEN' AND pos = 9")
-    enfant_min, enfant_max = (int(plage_row[0]), int(plage_row[1])) if plage_row else (0, 13)
-
-    return modalites, valeurs_c, (enfant_min, enfant_max)
+    ligne_plage = db.fetchone("SELECT val_min, val_max FROM plage WHERE UPPER(tab) = 'ENTRETIEN' AND pos = 9")
+    bornes_enfants = (int(ligne_plage[0]), int(ligne_plage[1])) if ligne_plage else (0, 13)
+    return modalites, valeurs_chaines, bornes_enfants
 
 
-def run_etl(
-    excel_source,
-    db_url=None,
-    supabase_key=None,
-    rules_path=RULES_PATH,
-    annee_cible=2024,
-    mode_import="replace_year",
-    export_csv_path=None,
-    export_audit_path=AUDIT_XLSX_PATH,
-):
-    """
-    Pipeline ETL adapté au MLD définitif de M. Dubois (PostgreSQL Neon / Neon HTTPS 443 / SQLite) :
-    - Valide chaque champ contre la métabase (MODALITE, VALEURS_C, PLAGE).
-    - Insère par lots dans ENTRETIEN, DEMANDE et SOLUTION.
-    - Consigne toute anomalie sans inventer de donnée.
-    """
-    resolved_url = resolve_db_url(db_url)
+def valider_code(valeur_brute, codes_valides, nom_colonne, message_erreur, enregistrer_anomalie,
+                 valeur_defaut=None, convertir_entier=True, obligatoire=False, valeurs_vides=("nc",)):
+    """Valide un code contre la métabase ; consigne une anomalie sans inventer si inconnu."""
+    code = nettoyer_cellule(valeur_brute)
+    if not code or (not obligatoire and code.lower() in valeurs_vides):
+        if obligatoire:
+            enregistrer_anomalie(nom_colonne, code, message_erreur, "Stocké NULL")
+        return valeur_defaut
+
+    if code in codes_valides:
+        return int(code) if convertir_entier else code
+
+    action = "Stocké NULL" if valeur_defaut is None else f"Affecté à {valeur_defaut} (Non renseigné)"
+    enregistrer_anomalie(nom_colonne, code, message_erreur, action)
+    return valeur_defaut
+
+
+def extraire_codes_multiples(ligne, colonnes_excel, corrections, codes_valides, message_erreur,
+                             nom_onglet, numero_ligne, log_normalisations, enregistrer_anomalie):
+    """Extrait les codes ordonnés de Dem.1..Dem.3 ou Sol.1..Sol.3 sans doublon sur un même entretien."""
+    resultats = []
+    codes_deja_vus = set()
+    position = 1
+
+    for col in colonnes_excel:
+        if col in ligne.index and pd.notna(ligne[col]):
+            valeur_brute = nettoyer_cellule(ligne[col])
+            code_propre = corrections.get(valeur_brute, valeur_brute)
+            if code_propre != valeur_brute:
+                log_normalisations.append({
+                    "onglet": nom_onglet, "ligne": numero_ligne,
+                    "colonne": col, "avant": valeur_brute, "apres": code_propre,
+                })
+            if code_propre in codes_valides:
+                if code_propre not in codes_deja_vus:
+                    resultats.append((position, code_propre))
+                    codes_deja_vus.add(code_propre)
+                    position += 1
+            else:
+                enregistrer_anomalie(col, valeur_brute, message_erreur, "Non inséré — à valider avec le client")
+    return resultats
+
+
+def run_etl(excel_source, db_url=None, rules_path=FICHIER_REGLES, annee_cible=2024,
+            mode_import="replace_year", export_csv_path=None, export_audit_path=FICHIER_AUDIT_EXCEL):
+    """Lit le classeur Excel annuel, contrôle chaque ligne contre la métabase et charge en base."""
+    url_finale = resolve_db_url(db_url)
     if export_csv_path is None:
         export_csv_path = f"anomalies_lignes_bizarres_{int(annee_cible)}.csv"
 
-    rules = load_rules(rules_path)
-    ortho_com = {k.lower(): v for k, v in rules.get("normalisation_orthographe_communes", {}).items()}
-    depts_hors = {k.lower(): v for k, v in rules.get("departements_hors_56", {}).items()}
-    corr_strictes = rules.get("corrections_syntaxiques_strictes", {})
+    regles = charger_regles(rules_path)
+    ortho_communes = {k.lower(): v for k, v in regles.get("normalisation_orthographe_communes", {}).items()}
+    depts_hors_56 = {k.lower(): v for k, v in regles.get("departements_hors_56", {}).items()}
+    corrections_strictes = regles.get("corrections_syntaxiques_strictes", {})
 
-    db = UniversalDB(resolved_url, supabase_key=supabase_key)
-    if db.is_https_supabase:
-        raise RuntimeError(
-            "Ce pipeline cible désormais PostgreSQL direct (Neon) ou SQLite avec le schéma définitif. "
-            "Renseignez DATABASE_URL = 'postgresql://...' dans .streamlit/secrets.toml."
-        )
+    db = UniversalDB(url_finale)
+    sql_init = SQL_TABLE_ANOMALIE if db.is_postgres else SQL_TABLE_ANOMALIE.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+    db.execute(sql_init)
+    db.commit()
 
-    _ensure_audit_table(db)
-    modalites, valeurs_c, (enfant_min, enfant_max) = _load_metabase_referentials(db)
+    modalites, valeurs_chaines, (enfant_min, enfant_max) = charger_referentiels_bdd(db)
+    liste_communes_ref = valeurs_chaines.get(("ENTRETIEN", 14), [])
+    communes_exactes = {c.lower(): c for c in liste_communes_ref}
+    communes_normalisees = {normaliser_nom_commune(c): c for c in liste_communes_ref}
 
-    valid_modes = modalites.get(("ENTRETIEN", 3), set())
-    valid_durees = modalites.get(("ENTRETIEN", 4), set())
-    valid_sexes = modalites.get(("ENTRETIEN", 5), set())
-    valid_ages = modalites.get(("ENTRETIEN", 6), set())
-    valid_vp = modalites.get(("ENTRETIEN", 7), set())
-    valid_sf = modalites.get(("ENTRETIEN", 8), set())
-    valid_mf = modalites.get(("ENTRETIEN", 10), set())
-    valid_prof = modalites.get(("ENTRETIEN", 11), set())
-    valid_ress = modalites.get(("ENTRETIEN", 12), set())
-    valid_origs = modalites.get(("ENTRETIEN", 13), set())
-    valid_dems = modalites.get(("DEMANDE", 3), set())
-    valid_sols = modalites.get(("SOLUTION", 3), set())
-
-    communes_list = valeurs_c.get(("ENTRETIEN", 14), [])
-    communes_exact = {c.lower(): c for c in communes_list}
-    communes_fuzzy = {_norm_key(c): c for c in communes_list}
-
+    # Nettoyage préalable selon le mode choisi
     if mode_import == "replace_year":
         if db.is_postgres:
-            db.execute("DELETE FROM demande WHERE num IN (SELECT num FROM entretien WHERE EXTRACT(YEAR FROM date_ent) = ?)", (int(annee_cible),))
-            db.execute("DELETE FROM solution WHERE num IN (SELECT num FROM entretien WHERE EXTRACT(YEAR FROM date_ent) = ?)", (int(annee_cible),))
-            db.execute("DELETE FROM entretien WHERE EXTRACT(YEAR FROM date_ent) = ?", (int(annee_cible),))
+            filtre_annee = "EXTRACT(YEAR FROM date_ent) = ?"
+            param_annee = (int(annee_cible),)
         else:
-            yr_str = str(int(annee_cible))
-            db.execute("DELETE FROM demande WHERE num IN (SELECT num FROM entretien WHERE strftime('%Y', date_ent) = ?)", (yr_str,))
-            db.execute("DELETE FROM solution WHERE num IN (SELECT num FROM entretien WHERE strftime('%Y', date_ent) = ?)", (yr_str,))
-            db.execute("DELETE FROM entretien WHERE strftime('%Y', date_ent) = ?", (yr_str,))
+            filtre_annee = "strftime('%Y', date_ent) = ?"
+            param_annee = (str(int(annee_cible)),)
+        db.execute(f"DELETE FROM demande WHERE num IN (SELECT num FROM entretien WHERE {filtre_annee})", param_annee)
+        db.execute(f"DELETE FROM solution WHERE num IN (SELECT num FROM entretien WHERE {filtre_annee})", param_annee)
+        db.execute(f"DELETE FROM entretien WHERE {filtre_annee}", param_annee)
         db.execute("DELETE FROM anomalie_import WHERE annee = ?", (int(annee_cible),))
         db.commit()
     elif mode_import == "reset_all":
-        db.execute("DELETE FROM demande")
-        db.execute("DELETE FROM solution")
-        db.execute("DELETE FROM entretien")
-        db.execute("DELETE FROM anomalie_import")
+        for table in ("demande", "solution", "entretien", "anomalie_import"):
+            db.execute(f"DELETE FROM {table}")
         if db.is_postgres:
             db.execute("SELECT setval(pg_get_serial_sequence('entretien', 'num'), 1, false)")
         db.commit()
 
-    xls = pd.ExcelFile(excel_source)
-    month_sheets = ['Jan', 'Fev', 'Mar', 'Avr', 'Mai', 'Juin', 'Juil', 'Aoû', 'Sep', 'Oct', 'Nov', 'Déc']
-    available_months = [(idx, s) for idx, s in enumerate(month_sheets, 1) if s in xls.sheet_names]
-
-    if not available_months:
+    classeur = pd.ExcelFile(excel_source)
+    noms_onglets_mois = ['Jan', 'Fev', 'Mar', 'Avr', 'Mai', 'Juin', 'Juil', 'Aoû', 'Sep', 'Oct', 'Nov', 'Déc']
+    onglets_presents = [(idx, nom) for idx, nom in enumerate(noms_onglets_mois, 1) if nom in classeur.sheet_names]
+    if not onglets_presents:
         db.close()
-        raise ValueError("Aucun onglet mensuel ('Jan' à 'Déc') trouvé dans le classeur Excel.")
+        raise ValueError("Aucun onglet mensuel ('Jan' à 'Déc') trouvé dans le fichier Excel.")
 
-    anomalies_db_rows = []
-    anomalies_csv_rows = []
-    normalisations_log = []
+    anomalies_pour_bdd = []
+    anomalies_pour_csv = []
+    log_normalisations = []
+    lot_entretiens = []
+    demandes_par_entretien = []
+    solutions_par_entretien = []
+    numeros_fiches_vus = set()
 
-    entretiens_batch = []
-    demandes_per_ent = []
-    solutions_per_ent = []
-
-    seen_nums = set()
-
-    def resolve_commune(dom_raw, sheet, excel_row, log_anom):
-        if not dom_raw:
-            log_anom("Domicile", "", "Commune manquante", "Stocké NULL (non deviné)")
+    def resoudre_commune(domicile_brut, nom_onglet, numero_ligne, enregistrer_anomalie):
+        if not domicile_brut:
+            enregistrer_anomalie("Domicile", "", "Commune manquante", "Stocké NULL (non deviné)")
             return None
 
-        key_low = dom_raw.lower()
-        if key_low in QPV_MAPPING:
-            target = QPV_MAPPING[key_low]
-            if target != dom_raw:
-                normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": "Domicile", "avant": dom_raw, "apres": target})
-            return target
+        cle_min = domicile_brut.lower()
+        commune_trouvee = None
+        if cle_min in MAPPING_QPV:
+            commune_trouvee = MAPPING_QPV[cle_min]
+        elif cle_min in MAPPING_HORS_56:
+            commune_trouvee = MAPPING_HORS_56[cle_min]
+        elif cle_min in depts_hors_56:
+            commune_trouvee = MAPPING_HORS_56.get(depts_hors_56[cle_min].lower(), "HORS 56 Autres départements")
+        else:
+            candidat = ortho_communes.get(cle_min, domicile_brut)
+            if candidat.lower() in communes_exactes:
+                commune_trouvee = communes_exactes[candidat.lower()]
+            elif normaliser_nom_commune(candidat) in communes_normalisees:
+                commune_trouvee = communes_normalisees[normaliser_nom_commune(candidat)]
 
-        if key_low in HORS_56_MAPPING:
-            target = HORS_56_MAPPING[key_low]
-            normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": "Domicile", "avant": dom_raw, "apres": target})
-            return target
+        if commune_trouvee:
+            if commune_trouvee != domicile_brut:
+                log_normalisations.append({
+                    "onglet": nom_onglet, "ligne": numero_ligne,
+                    "colonne": "Domicile", "avant": domicile_brut, "apres": commune_trouvee,
+                })
+            return commune_trouvee
 
-        if key_low in depts_hors:
-            mapped_h = depts_hors[key_low].lower()
-            target = HORS_56_MAPPING.get(mapped_h, "HORS 56 Autres départements")
-            normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": "Domicile", "avant": dom_raw, "apres": target})
-            return target
+        enregistrer_anomalie("Domicile", domicile_brut, "Commune absente de VALEURS_C (référentiel MLD)", "Conservé tel quel pour audit client")
+        return domicile_brut[:50]
 
-        candidate = ortho_com.get(key_low, dom_raw)
-        if candidate.lower() in communes_exact:
-            target = communes_exact[candidate.lower()]
-            if target != dom_raw:
-                normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": "Domicile", "avant": dom_raw, "apres": target})
-            return target
-
-        nk = _norm_key(candidate)
-        if nk in communes_fuzzy:
-            target = communes_fuzzy[nk]
-            if target != dom_raw:
-                normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": "Domicile", "avant": dom_raw, "apres": target})
-            return target
-
-        log_anom("Domicile", dom_raw, "Commune absente de VALEURS_C (référentiel MLD)", "Conservé tel quel pour audit client")
-        return dom_raw[:50]
-
-    for mois_idx, sheet in available_months:
-        df = pd.read_excel(xls, sheet_name=sheet)
-        if 'N°' not in df.columns:
+    # Lecture onglet par onglet (de Janvier à Décembre)
+    for numero_mois, nom_onglet in onglets_presents:
+        df_mois = pd.read_excel(classeur, sheet_name=nom_onglet)
+        if 'N°' not in df_mois.columns:
             continue
 
-        col_letters = {
-            col_name: get_column_letter(col_i + 1)
-            for col_i, col_name in enumerate(df.columns)
-        }
-        df['N_num'] = pd.to_numeric(df['N°'], errors='coerce')
+        lettres_colonnes = {col: get_column_letter(i + 1) for i, col in enumerate(df_mois.columns)}
+        df_mois['numero_propre'] = pd.to_numeric(df_mois['N°'], errors='coerce')
 
-        for idx, row in df[df['N_num'].notna()].iterrows():
-            excel_row = int(idx) + 2
-            num_fiche = int(row['N_num'])
+        for idx, ligne in df_mois[df_mois['numero_propre'].notna()].iterrows():
+            numero_ligne_excel = int(idx) + 2
+            numero_fiche = int(ligne['numero_propre'])
 
-            def log_anom(col, val_brute, type_a, action):
-                col_let = col_letters.get(col, "?")
-                cell_ref = f"{col_let}{excel_row}" if col_let != "?" else f"L{excel_row}"
-                val_str = "VIDE" if (val_brute is None or (isinstance(val_brute, float) and pd.isna(val_brute)) or str(val_brute).strip() == "") else str(val_brute)
+            def enregistrer_anomalie(colonne, valeur_brute, type_anomalie, action):
+                lettre = lettres_colonnes.get(colonne, "?")
+                cellule = f"{lettre}{numero_ligne_excel}" if lettre != "?" else f"L{numero_ligne_excel}"
+                val_txt = "VIDE" if (valeur_brute is None or pd.isna(valeur_brute) or str(valeur_brute).strip() == "") else str(valeur_brute)
                 commentaire = (
-                    f"Problème détecté dans l'onglet '{sheet}', ligne {excel_row}, cellule {cell_ref} "
-                    f"(colonne '{col}', fiche N°{num_fiche}) : valeur '{val_str}' — {type_a}."
+                    f"Problème détecté dans l'onglet '{nom_onglet}', ligne {numero_ligne_excel}, cellule {cellule} "
+                    f"(colonne '{colonne}', fiche N°{numero_fiche}) : valeur '{val_txt}' — {type_anomalie}."
                 )
-                anomalies_db_rows.append((
-                    int(annee_cible), sheet, excel_row, cell_ref, num_fiche,
-                    col, val_str, commentaire, type_a, action, "A_VERIFIER_CLIENT"
+                anomalies_pour_bdd.append((
+                    int(annee_cible), nom_onglet, numero_ligne_excel, cellule, numero_fiche,
+                    colonne, val_txt, commentaire, type_anomalie, action, "A_VERIFIER_CLIENT",
                 ))
-                csv_entry = {
-                    "ID_Anomalie": len(anomalies_csv_rows) + 1,
-                    "Onglet_Mois": sheet,
-                    "Ligne_Excel": excel_row,
-                    "Cellule_Excel": cell_ref,
-                    "Num_Fiche": num_fiche,
-                    "Colonne_En_Erreur": col,
-                    "Valeur_Bizarre": val_str,
-                    "Commentaire": commentaire,
-                    "Action_ETL_Actuelle": action,
+                entree_csv = {
+                    "ID_Anomalie": len(anomalies_pour_csv) + 1, "Onglet_Mois": nom_onglet,
+                    "Ligne_Excel": numero_ligne_excel, "Cellule_Excel": cellule, "Num_Fiche": numero_fiche,
+                    "Colonne_En_Erreur": colonne, "Valeur_Bizarre": val_txt,
+                    "Commentaire": commentaire, "Action_ETL_Actuelle": action,
                 }
-                for c_ctx in CONTEXT_COLS:
-                    csv_entry[f"LigneComplexe_{c_ctx}"] = row.get(c_ctx, "")
-                anomalies_csv_rows.append(csv_entry)
+                for col_ctx in COLONNES_CONTEXTE:
+                    entree_csv[f"LigneComplexe_{col_ctx}"] = ligne.get(col_ctx, "")
+                anomalies_pour_csv.append(entree_csv)
 
-            if num_fiche in seen_nums:
-                log_anom("N°", num_fiche, "Doublon de numéro de fiche dans l'année", "Conservé avec identifiant NUM distinct")
-            seen_nums.add(num_fiche)
+            if numero_fiche in numeros_fiches_vus:
+                enregistrer_anomalie("N°", numero_fiche, "Doublon de numéro de fiche dans l'année", "Conservé avec identifiant NUM distinct")
+            numeros_fiches_vus.add(numero_fiche)
 
-            # MODE (SMALLINT, 1..5)
-            mode_s = _clean_code(row.get('Mode'))
-            if mode_s in valid_modes:
-                mode_val = int(mode_s)
-            else:
-                log_anom("Mode", mode_s, "Code mode manquant ou inconnu (attendu : 1 à 5)", "Stocké NULL")
-                mode_val = None
+            # Contrôle des variables codifiées sur la table MODALITE
+            code_mode = valider_code(ligne.get('Mode'), modalites.get(("ENTRETIEN", 3), set()), "Mode", "Code mode manquant ou inconnu (attendu : 1 à 5)", enregistrer_anomalie, obligatoire=True)
+            code_duree = valider_code(ligne.get('Durée'), modalites.get(("ENTRETIEN", 4), set()), "Durée", "Code durée inconnu (attendu : 1 à 5)", enregistrer_anomalie, valeurs_vides=())
+            code_sexe = valider_code(ligne.get('Sexe'), modalites.get(("ENTRETIEN", 5), set()), "Sexe", "Code sexe inconnu (attendu : 1 à 4)", enregistrer_anomalie, valeurs_vides=())
+            code_age = valider_code(ligne.get('Age'), modalites.get(("ENTRETIEN", 6), set()), "Age", "Code âge hors nomenclature (attendu : 1 à 5)", enregistrer_anomalie)
+            code_vient_pour = valider_code(ligne.get('Vient pr'), modalites.get(("ENTRETIEN", 7), set()), "Vient pr", "Code 'Vient pour' hors nomenclature (attendu : 1 à 6)", enregistrer_anomalie)
+            code_sit_fam = valider_code(ligne.get('Sit° Fam'), modalites.get(("ENTRETIEN", 8), set()), "Sit° Fam", "Code situation familiale hors nomenclature", enregistrer_anomalie, valeur_defaut='7', convertir_entier=False)
+            code_modele_fam = valider_code(ligne.get('Modèle fam.'), modalites.get(("ENTRETIEN", 10), set()), "Modèle fam.", "Code modèle familial hors nomenclature (attendu : 1 à 3)", enregistrer_anomalie, valeurs_vides=("nc", "0"))
+            code_profession = valider_code(ligne.get('Prof°'), modalites.get(("ENTRETIEN", 11), set()), "Prof°", "Code profession hors nomenclature (attendu : 1 à 12)", enregistrer_anomalie, valeur_defaut=12)
+            code_ressource = valider_code(ligne.get('Ress. 1'), modalites.get(("ENTRETIEN", 12), set()), "Ress. 1", "Code ressource hors nomenclature (attendu : 1 à 11)", enregistrer_anomalie, valeur_defaut=11)
 
-            # DUREE (SMALLINT, 1..5)
-            duree_s = _clean_code(row.get('Durée'))
-            if not duree_s:
-                duree_val = None
-            elif duree_s in valid_durees:
-                duree_val = int(duree_s)
-            else:
-                log_anom("Durée", duree_s, "Code durée inconnu (attendu : 1 à 5)", "Stocké NULL")
-                duree_val = None
-
-            # SEXE (SMALLINT, 1..4)
-            sexe_s = _clean_code(row.get('Sexe'))
-            if not sexe_s:
-                sexe_val = None
-            elif sexe_s in valid_sexes:
-                sexe_val = int(sexe_s)
-            else:
-                log_anom("Sexe", sexe_s, "Code sexe inconnu (attendu : 1 à 4)", "Stocké NULL")
-                sexe_val = None
-
-            # AGE (SMALLINT, 1..5)
-            age_s = _clean_code(row.get('Age'))
-            if not age_s or age_s.lower() == 'nc':
-                age_val = None
-            elif age_s in valid_ages:
-                age_val = int(age_s)
-            else:
-                log_anom("Age", age_s, "Code âge hors nomenclature (attendu : 1 à 5)", "Stocké NULL")
-                age_val = None
-
-            # VIENT_PR (SMALLINT, 1..6)
-            vp_s = _clean_code(row.get('Vient pr'))
-            if not vp_s or vp_s.lower() == 'nc':
-                vp_val = None
-            elif vp_s in valid_vp:
-                vp_val = int(vp_s)
-            else:
-                log_anom("Vient pr", vp_s, "Code 'Vient pour' hors nomenclature (attendu : 1 à 6)", "Stocké NULL")
-                vp_val = None
-
-            # SIT_FAM (VARCHAR(2), '1'..'7')
-            sf_s = _clean_code(row.get('Sit° Fam'))
-            if not sf_s or sf_s.lower() == 'nc':
-                sf_val = '7'
-            elif sf_s in valid_sf:
-                sf_val = sf_s
-            else:
-                log_anom("Sit° Fam", sf_s, "Code situation familiale hors nomenclature", "Affecté à '7' (Non renseigné)")
-                sf_val = '7'
-
-            # ENFANT (SMALLINT, PLAGE 0..13)
-            enfts_s = _clean_code(row.get('Enfts'))
-            if not enfts_s or enfts_s.lower() == 'nc':
-                nb_enfts = None
-            else:
+            # Contrôle du nombre d'enfants sur la table PLAGE (0..13)
+            enfants_brut = nettoyer_cellule(ligne.get('Enfts'))
+            nb_enfants = None
+            if enfants_brut and enfants_brut.lower() != 'nc':
                 try:
-                    n_e = int(float(enfts_s))
-                    if enfant_min <= n_e <= enfant_max:
-                        nb_enfts = n_e
+                    valeur_enft = int(float(enfants_brut))
+                    if enfant_min <= valeur_enft <= enfant_max:
+                        nb_enfants = valeur_enft
                     else:
-                        log_anom("Enfts", enfts_s, f"Nombre d'enfants hors plage ({enfant_min}..{enfant_max})", "Stocké NULL")
-                        nb_enfts = None
+                        enregistrer_anomalie("Enfts", enfants_brut, f"Nombre d'enfants hors plage ({enfant_min}..{enfant_max})", "Stocké NULL")
                 except ValueError:
-                    log_anom("Enfts", enfts_s, "Valeur non numérique pour le nombre d'enfants", "Stocké NULL")
-                    nb_enfts = None
+                    enregistrer_anomalie("Enfts", enfants_brut, "Valeur non numérique pour le nombre d'enfants", "Stocké NULL")
 
-            # MODELE_FAM (SMALLINT, 1..3)
-            mf_s = _clean_code(row.get('Modèle fam.'))
-            if not mf_s or mf_s.lower() == 'nc' or mf_s == '0':
-                mf_val = None
-            elif mf_s in valid_mf:
-                mf_val = int(mf_s)
-            else:
-                log_anom("Modèle fam.", mf_s, "Code modèle familial hors nomenclature (attendu : 1 à 3)", "Stocké NULL")
-                mf_val = None
-
-            # PROFESSION (SMALLINT, 1..12)
-            prof_s = _clean_code(row.get('Prof°'))
-            if not prof_s or prof_s.lower() == 'nc':
-                prof_val = 12
-            elif prof_s in valid_prof:
-                prof_val = int(prof_s)
-            else:
-                log_anom("Prof°", prof_s, "Code profession hors nomenclature (attendu : 1 à 12)", "Affecté à 12 (Non renseigné)")
-                prof_val = 12
-
-            # RESS (SMALLINT, 1..11)
-            ress_s = _clean_code(row.get('Ress. 1'))
-            if not ress_s or ress_s.lower() == 'nc':
-                ress_val = 11
-            elif ress_s in valid_ress:
-                ress_val = int(ress_s)
-            else:
-                log_anom("Ress. 1", ress_s, "Code ressource hors nomenclature (attendu : 1 à 11)", "Affecté à 11 (Non renseigné)")
-                ress_val = 11
-
-            # ORIGINE (VARCHAR(2))
-            orig_raw = _clean_code(row.get('Origine'))
-            part_from_orig = None
-            orig_val = None
-            if orig_raw:
-                if 'AQTA' in orig_raw.upper():
-                    part_from_orig = 'PJ AQTA'
-                elif 'QUEST' in orig_raw.upper():
-                    part_from_orig = 'PJ Questembert'
-                mapped_orig = corr_strictes.get("origine", {}).get(orig_raw, orig_raw)
-                if mapped_orig != orig_raw:
-                    normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": "Origine", "avant": orig_raw, "apres": mapped_orig})
-                if mapped_orig in valid_origs:
-                    orig_val = mapped_orig
+            # Origine du contact
+            origine_brute = nettoyer_cellule(ligne.get('Origine'))
+            partenaire_depuis_origine = None
+            code_origine = None
+            if origine_brute:
+                if 'AQTA' in origine_brute.upper():
+                    partenaire_depuis_origine = 'PJ AQTA'
+                elif 'QUEST' in origine_brute.upper():
+                    partenaire_depuis_origine = 'PJ Questembert'
+                origine_corrigee = corrections_strictes.get("origine", {}).get(origine_brute, origine_brute)
+                if origine_corrigee != origine_brute:
+                    log_normalisations.append({
+                        "onglet": nom_onglet, "ligne": numero_ligne_excel,
+                        "colonne": "Origine", "avant": origine_brute, "apres": origine_corrigee,
+                    })
+                if origine_corrigee in modalites.get(("ENTRETIEN", 13), set()):
+                    code_origine = origine_corrigee
                 else:
-                    log_anom("Origine", orig_raw, "Code origine absent de MODALITE", "Stocké NULL — à valider avec le client")
+                    enregistrer_anomalie("Origine", origine_brute, "Code origine absent de MODALITE", "Stocké NULL — à valider avec le client")
 
-            # DATE_ENT & PARTENAIRE (libellés exacts de VALEURS_C pos=15)
-            part_raw = _clean_code(row.get('Partenaire'))
-            partenaire_val = part_from_orig or 'Néant'
-            date_str = f"{int(annee_cible)}-{mois_idx:02d}-01"
+            # Date de l'entretien et partenaire
+            partenaire_brut = nettoyer_cellule(ligne.get('Partenaire'))
+            nom_partenaire = partenaire_depuis_origine or 'Néant'
+            date_entretien = f"{int(annee_cible)}-{numero_mois:02d}-01"
 
-            if part_raw:
-                m = re.search(r'(\d{1,2})/(\d{1,2})', part_raw)
-                if m:
-                    j, mo = int(m.group(1)), int(m.group(2))
-                    if 1 <= j <= 31 and 1 <= mo <= 12:
-                        date_str = f"{int(annee_cible)}-{mo:02d}-{j:02d}"
-                low_p = part_raw.lower()
-                if 'aqta' in low_p:
-                    partenaire_val = 'PJ AQTA'
-                elif 'quest' in low_p:
-                    partenaire_val = 'PJ Questembert'
-                elif 'avocat mineur' in low_p:
-                    partenaire_val = 'Avocat Mineur'
-                elif 'avocat' in low_p:
-                    partenaire_val = 'Avocat'
-                elif 'conciliateur' in low_p:
-                    partenaire_val = 'Conciliateur'
-                elif 'notaire' in low_p:
-                    partenaire_val = 'Notaire'
-                elif 'défenseur' in low_p or 'defenseur' in low_p:
-                    partenaire_val = 'Défenseur des Droit'
-                elif 'néant' in low_p or 'neant' in low_p:
-                    partenaire_val = 'Néant'
+            if partenaire_brut:
+                match_date = re.search(r'(\d{1,2})/(\d{1,2})', partenaire_brut)
+                if match_date and 1 <= int(match_date.group(1)) <= 31 and 1 <= int(match_date.group(2)) <= 12:
+                    date_entretien = f"{int(annee_cible)}-{int(match_date.group(2)):02d}-{int(match_date.group(1)):02d}"
+
+                part_min = partenaire_brut.lower()
+                if 'aqta' in part_min:
+                    nom_partenaire = 'PJ AQTA'
+                elif 'quest' in part_min:
+                    nom_partenaire = 'PJ Questembert'
+                elif 'avocat mineur' in part_min:
+                    nom_partenaire = 'Avocat Mineur'
+                elif 'avocat' in part_min:
+                    nom_partenaire = 'Avocat'
+                elif 'conciliateur' in part_min:
+                    nom_partenaire = 'Conciliateur'
+                elif 'notaire' in part_min:
+                    nom_partenaire = 'Notaire'
+                elif 'défenseur' in part_min or 'defenseur' in part_min:
+                    nom_partenaire = 'Défenseur des Droit'
+                elif 'néant' in part_min or 'neant' in part_min:
+                    nom_partenaire = 'Néant'
                 else:
-                    log_anom("Partenaire", part_raw, "Libellé partenaire absent de VALEURS_C", "Affecté à 'Néant'")
+                    enregistrer_anomalie("Partenaire", partenaire_brut, "Libellé partenaire absent de VALEURS_C", "Affecté à 'Néant'")
 
-            # COMMUNE (VARCHAR(50), VALEURS_C pos=14)
-            dom_raw = _clean_code(row.get('Domicile'))
-            commune_val = resolve_commune(dom_raw, sheet, excel_row, log_anom)
+            nom_commune = resoudre_commune(nettoyer_cellule(ligne.get('Domicile')), nom_onglet, numero_ligne_excel, enregistrer_anomalie)
 
-            entretiens_batch.append((
-                date_str, mode_val, duree_val, sexe_val, age_val, vp_val,
-                sf_val, nb_enfts, mf_val, prof_val, ress_val, orig_val,
-                commune_val, partenaire_val
+            lot_entretiens.append((
+                date_entretien, code_mode, code_duree, code_sexe, code_age, code_vient_pour,
+                code_sit_fam, nb_enfants, code_modele_fam, code_profession, code_ressource,
+                code_origine, nom_commune, nom_partenaire,
             ))
 
-            # DEMANDES (table DEMANDE : NUM, POS, NATURE)
-            row_dems = []
-            seen_dems = set()
-            pos_d = 1
-            for col_d in ('Dem.1', 'Dem.2', 'Dem.3'):
-                if col_d in df.columns and pd.notna(row[col_d]):
-                    d_raw = _clean_code(row[col_d])
-                    d_code = corr_strictes.get("demande", {}).get(d_raw, d_raw)
-                    if d_code != d_raw:
-                        normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": col_d, "avant": d_raw, "apres": d_code})
-                    if d_code in valid_dems:
-                        if d_code not in seen_dems:
-                            row_dems.append((pos_d, d_code))
-                            seen_dems.add(d_code)
-                            pos_d += 1
-                    else:
-                        log_anom(col_d, d_raw, "Code demande inconnu (absent de MODALITE)", "Non inséré — à valider avec le client")
-            demandes_per_ent.append(row_dems)
+            # Extraction des demandes (Dem.1 à Dem.3) puis des solutions (Sol.1 à Sol.3)
+            demandes_ligne = extraire_codes_multiples(
+                ligne, ('Dem.1', 'Dem.2', 'Dem.3'), corrections_strictes.get("demande", {}),
+                modalites.get(("DEMANDE", 3), set()), "Code demande inconnu (absent de MODALITE)",
+                nom_onglet, numero_ligne_excel, log_normalisations, enregistrer_anomalie,
+            )
+            solutions_ligne = extraire_codes_multiples(
+                ligne, ('Sol.1', 'Sol.2', 'Sol.3'), corrections_strictes.get("reponse", {}),
+                modalites.get(("SOLUTION", 3), set()), "Code solution inconnu (absent de MODALITE)",
+                nom_onglet, numero_ligne_excel, log_normalisations, enregistrer_anomalie,
+            )
+            demandes_par_entretien.append(demandes_ligne)
+            solutions_par_entretien.append(solutions_ligne)
 
-            # SOLUTIONS (table SOLUTION : NUM, POS, NATURE)
-            row_sols = []
-            seen_sols = set()
-            pos_s = 1
-            for col_s in ('Sol.1', 'Sol.2', 'Sol.3'):
-                if col_s in df.columns and pd.notna(row[col_s]):
-                    s_raw = _clean_code(row[col_s])
-                    s_code = corr_strictes.get("reponse", {}).get(s_raw, s_raw)
-                    if s_code != s_raw:
-                        normalisations_log.append({"onglet": sheet, "ligne": excel_row, "colonne": col_s, "avant": s_raw, "apres": s_code})
-                    if s_code in valid_sols:
-                        if s_code not in seen_sols:
-                            row_sols.append((pos_s, s_code))
-                            seen_sols.add(s_code)
-                            pos_s += 1
-                    else:
-                        log_anom(col_s, s_raw, "Code solution inconnu (absent de MODALITE)", "Non inséré — à valider avec le client")
-            solutions_per_ent.append(row_sols)
-
-    # Insertion rapide par lots (compatible PostgreSQL 5432, Neon HTTPS 443 et SQLite)
-    inserted_nums = db.bulk_insert(
+    # Insertion par lots dans ENTRETIEN, DEMANDE, SOLUTION et ANOMALIE_IMPORT
+    ids_inseres = db.bulk_insert(
         "entretien",
         ["date_ent", "mode", "duree", "sexe", "age", "vient_pr",
          "sit_fam", "enfant", "modele_fam", "profession", "ress",
          "origine", "commune", "partenaire"],
-        entretiens_batch,
+        lot_entretiens,
         returning="num",
         chunk_size=200,
     )
 
-    demandes_batch = []
-    solutions_batch = []
-    for num_id, dems, sols in zip(inserted_nums, demandes_per_ent, solutions_per_ent):
-        n_id = int(num_id)
-        for pos_d, nature_d in dems:
-            demandes_batch.append((n_id, pos_d, nature_d))
-        for pos_s, nature_s in sols:
-            solutions_batch.append((n_id, pos_s, nature_s))
+    lot_demandes = []
+    lot_solutions = []
+    for id_ent, demandes_ent, solutions_ent in zip(ids_inseres, demandes_par_entretien, solutions_par_entretien):
+        num_ent = int(id_ent)
+        for position, code_dem in demandes_ent:
+            lot_demandes.append((num_ent, position, code_dem))
+        for position, code_sol in solutions_ent:
+            lot_solutions.append((num_ent, position, code_sol))
 
-    db.bulk_insert("demande", ["num", "pos", "nature"], demandes_batch, chunk_size=500)
-    db.bulk_insert("solution", ["num", "pos", "nature"], solutions_batch, chunk_size=500)
+    db.bulk_insert("demande", ["num", "pos", "nature"], lot_demandes, chunk_size=500)
+    db.bulk_insert("solution", ["num", "pos", "nature"], lot_solutions, chunk_size=500)
     db.bulk_insert(
         "anomalie_import",
         ["annee", "onglet", "ligne_excel", "cellule_excel", "num_fiche",
          "colonne", "valeur_brute", "commentaire", "type_anomalie", "action_prise", "statut"],
-        anomalies_db_rows,
+        anomalies_pour_bdd,
         chunk_size=200,
     )
     db.commit()
     db.close()
 
-    df_csv_out = pd.DataFrame(anomalies_csv_rows)
+    # Export des fichiers de contrôle qualité
+    df_anomalies_out = pd.DataFrame(anomalies_pour_csv)
     if export_csv_path:
-        df_csv_out.to_csv(export_csv_path, sep=";", index=False, encoding="utf-8-sig")
-
+        df_anomalies_out.to_csv(export_csv_path, sep=";", index=False, encoding="utf-8-sig")
     if export_audit_path:
         with pd.ExcelWriter(export_audit_path, engine="openpyxl") as writer:
-            df_csv_out.to_excel(writer, sheet_name="Anomalies_Lignes_Bizarres", index=False)
-            pd.DataFrame(normalisations_log).to_excel(writer, sheet_name="Normalisations_Appliquees", index=False)
+            df_anomalies_out.to_excel(writer, sheet_name="Anomalies_Lignes_Bizarres", index=False)
+            pd.DataFrame(log_normalisations).to_excel(writer, sheet_name="Normalisations_Appliquees", index=False)
 
-    if getattr(db, "is_neon_https", False):
-        moteur_label = "Neon HTTPS SQL (Port 443 / MLD Définitif)"
+    if db.is_neon_https:
+        moteur = "Neon HTTPS SQL (Port 443 / MLD Définitif)"
     elif db.is_postgres:
-        moteur_label = "PostgreSQL Direct (Neon / MLD Définitif)"
+        moteur = "PostgreSQL Direct (Neon / MLD Définitif)"
     else:
-        moteur_label = "SQLite (Local / MLD Définitif)"
+        moteur = "SQLite (Local / MLD Définitif)"
 
     return {
-        "moteur_bdd": moteur_label,
-        "onglets_lus": len(available_months),
-        "entretiens_importes": len(entretiens_batch),
-        "demandes_inserees": len(demandes_batch),
-        "reponses_inserees": len(solutions_batch),
-        "normalisations_deterministes": len(normalisations_log),
-        "anomalies_consignees_sans_invention": len(anomalies_csv_rows),
+        "moteur_bdd": moteur,
+        "onglets_lus": len(onglets_presents),
+        "entretiens_importes": len(lot_entretiens),
+        "demandes_inserees": len(lot_demandes),
+        "reponses_inserees": len(lot_solutions),
+        "normalisations_deterministes": len(log_normalisations),
+        "anomalies_consignees_sans_invention": len(anomalies_pour_csv),
         "fichier_csv_anomalies": export_csv_path,
     }
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Pipeline ETL MLD Définitif (PostgreSQL Neon / SQLite) — Maison du Droit de Vannes")
-    parser.add_argument("excel_file", nargs="?", default="24 12 Mais.Droit STATS 2024.xlsx", help="Chemin du fichier Excel (.xlsx)")
-    parser.add_argument("--db-url", default=None, help="URL PostgreSQL Neon (postgresql://...) ou sqlite:///maison_droit.db")
-    parser.add_argument("--annee", type=int, default=2024, help="Année des données (défaut: 2024)")
+    parser = argparse.ArgumentParser(description="Pipeline ETL — Maison du Droit de Vannes")
+    parser.add_argument("excel_file", nargs="?", default="24 12 Mais.Droit STATS 2024.xlsx", help="Chemin du classeur Excel")
+    parser.add_argument("--db-url", default=None, help="URL PostgreSQL Neon ou SQLite")
+    parser.add_argument("--annee", type=int, default=2024, help="Année cible (défaut : 2024)")
     parser.add_argument("--mode", choices=["replace_year", "append", "reset_all"], default="reset_all", help="Mode d'import")
-    parser.add_argument("--csv-anomalies", default=None, help="Chemin du CSV de sortie des anomalies")
+    parser.add_argument("--csv-anomalies", default=None, help="Chemin du CSV d'anomalies")
     args = parser.parse_args()
 
     if not os.path.exists(args.excel_file):
@@ -597,5 +472,5 @@ if __name__ == "__main__":
         export_csv_path=args.csv_anomalies,
     )
     print("=== RAPPORT D'EXÉCUTION ETL ===")
-    for k, v in rapport.items():
-        print(f"  - {k}: {v}")
+    for cle, valeur in rapport.items():
+        print(f"  - {cle}: {valeur}")

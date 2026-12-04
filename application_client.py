@@ -6,9 +6,11 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 from db_adapter import UniversalDB
 
+# Configuration de la page et habillage CSS
 st.set_page_config(
     page_title="Maison du Droit de Vannes — Point Justice",
     layout="wide",
@@ -17,6 +19,17 @@ st.set_page_config(
 
 st.markdown("""
 <style>
+    .block-container {
+        padding-top: 1.2rem !important;
+    }
+    section[data-testid="stSidebar"] > div:first-child {
+        padding-top: 0.5rem !important;
+    }
+    div[data-testid="stSidebarHeader"] {
+        height: 1.5rem;
+        min-height: 1.5rem;
+        padding: 0 !important;
+    }
     .main-header {
         background: linear-gradient(90deg, #1E3A5F 0%, #2B547E 100%);
         padding: 1.2rem 1.5rem;
@@ -35,6 +48,8 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+
+# Dictionnaires d'affichage et de regroupement par grande famille
 MOIS_LABELS = {
     1: "01 - Janvier", 2: "02 - Février", 3: "03 - Mars", 4: "04 - Avril",
     5: "05 - Mai", 6: "06 - Juin", 7: "07 - Juillet", 8: "08 - Août",
@@ -66,241 +81,275 @@ CATEGORIES_SOLUTIONS = {
 }
 
 
-def get_client_db_url():
-    url = ""
+def recuperer_url_bdd():
+    """Lit la chaîne de connexion dans les secrets Streamlit ou les variables d'environnement."""
     try:
         if "DATABASE_URL" in st.secrets:
-            url = str(st.secrets["DATABASE_URL"]).strip()
+            return str(st.secrets["DATABASE_URL"]).strip()
     except Exception:
         pass
-    if not url:
-        url = os.environ.get("DATABASE_URL", "").strip()
-    if not url:
-        url = "sqlite:///maison_droit.db"
-    return url
+    return os.environ.get("DATABASE_URL", "").strip() or "sqlite:///maison_droit.db"
 
 
-CLIENT_DB_URL = get_client_db_url()
-
-
-def _code_str(val):
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+def nettoyer_code(valeur):
+    """Transforme une valeur brute (ex: 1.0) en code texte propre ('1')."""
+    if pd.isna(valeur):
         return None
-    s = str(val).strip()
-    if not s or s.lower() == "none":
+    texte = str(valeur).strip()
+    if not texte or texte.lower() == "none":
         return None
-    if s.endswith(".0") and s[:-2].isdigit():
-        return s[:-2]
-    return s
+    if texte.endswith(".0") and texte[:-2].isdigit():
+        return texte[:-2]
+    return texte
 
 
-def _strip_prefix(lib: str, prefix: str) -> str:
-    if lib and prefix and lib.startswith(prefix) and len(lib) > len(prefix):
-        return lib[len(prefix):].strip(" -:")
-    return lib
+def retirer_prefixe(libelle, prefixe):
+    """Enlève le nom du domaine au début d'un sous-libellé pour alléger les tableaux."""
+    if libelle and prefixe and libelle.startswith(prefixe) and len(libelle) > len(prefixe):
+        return libelle[len(prefixe):].strip(" -:")
+    return libelle
 
 
-def _load_all_from_db(db: UniversalDB):
-    df_ent_raw = db.read_df("""
+def charger_metabase(db):
+    """Charge les tables de métadonnées (MODALITE, VALEURS_C, VARIABLE, PLAGE) et la géographie."""
+    df_modalites = db.read_df("SELECT UPPER(tab) AS tab, pos, TRIM(code) AS code, pos_m, TRIM(lib_m) AS lib_m FROM modalite ORDER BY tab, pos, pos_m")
+    df_chaines = db.read_df("SELECT UPPER(tab) AS tab, pos, pos_c, TRIM(lib) AS lib FROM valeurs_c ORDER BY tab, pos, pos_c")
+    df_variables = db.read_df("SELECT UPPER(tab) AS tab, pos, defval FROM variable")
+    df_plages = db.read_df("SELECT UPPER(tab) AS tab, pos, val_min, val_max FROM plage")
+    df_agglos = db.read_df("SELECT code_a, nom_a, acronyme FROM agglo")
+    df_communes = db.read_df("SELECT code_c, nom_c, code_a FROM commune")
+    df_quartiers = db.read_df("SELECT code_q, nom_q, code_c FROM quartier")
+
+    # Dictionnaires des modalités : {(TABLE, POSITION): {code: libellé}}
+    modalites = {}
+    for table, pos, code, libelle in zip(df_modalites["tab"], df_modalites["pos"], df_modalites["code"], df_modalites["lib_m"]):
+        cle = (str(table), int(pos))
+        if cle not in modalites:
+            modalites[cle] = {}
+        modalites[cle][str(code)] = str(libelle)
+
+    # Listes de valeurs texte (communes et partenaires)
+    listes_chaines = {}
+    chaines_par_pos = {}
+    for table, pos, pos_c, libelle in zip(df_chaines["tab"], df_chaines["pos"], df_chaines["pos_c"], df_chaines["lib"]):
+        cle = (str(table), int(pos))
+        listes_chaines.setdefault(cle, []).append(str(libelle))
+        chaines_par_pos.setdefault(cle, {})[int(pos_c)] = str(libelle)
+
+    # Valeurs par défaut (ex: Vannes via defval = 261) et bornes numériques (enfants)
+    valeurs_defaut = {}
+    for table, pos, defval in zip(df_variables["tab"], df_variables["pos"], df_variables["defval"]):
+        if pd.notna(defval):
+            valeurs_defaut[(str(table), int(pos))] = int(defval)
+
+    plage_enfants = (0, 13)
+    if len(df_plages) > 0:
+        ligne_plage = df_plages[(df_plages["tab"] == "ENTRETIEN") & (df_plages["pos"].astype(int) == 9)]
+        if len(ligne_plage) > 0:
+            plage_enfants = (int(ligne_plage.iloc[0]["val_min"]), int(ligne_plage.iloc[0]["val_max"]))
+
+    # Référentiel géographique : EPCI, communes et quartiers prioritaires (QPV)
+    libelles_agglo = {}
+    for code_a, nom_a, acronyme in zip(df_agglos["code_a"], df_agglos["nom_a"], df_agglos["acronyme"]):
+        acro_propre = str(acronyme).strip() if pd.notna(acronyme) else ""
+        nom_propre = str(nom_a).strip()
+        libelles_agglo[int(code_a)] = f"{acro_propre} — {nom_propre}" if acro_propre else nom_propre
+
+    commune_vers_epci = {}
+    code_commune_vers_nom = {}
+    code_commune_vers_epci = {}
+    for code_c, nom_c, code_a in zip(df_communes["code_c"], df_communes["nom_c"], df_communes["code_a"]):
+        id_com = int(code_c)
+        nom_com = str(nom_c).strip()
+        code_commune_vers_nom[id_com] = nom_com
+        if pd.notna(code_a):
+            epci = libelles_agglo.get(int(code_a), "Autres communes du Morbihan (56)")
+        elif nom_com.upper().startswith("HORS 56"):
+            epci = "Hors Morbihan (Hors 56)"
+        else:
+            epci = "Autres communes du Morbihan (56)"
+        commune_vers_epci[nom_com] = epci
+        code_commune_vers_epci[id_com] = epci
+
+    infos_qpv = {}
+    for nom_q, code_c in zip(df_quartiers["nom_q"], df_quartiers["code_c"]):
+        nom_quartier = str(nom_q).strip()
+        id_com = int(code_c)
+        infos_qpv[nom_quartier] = (
+            code_commune_vers_nom.get(id_com, nom_quartier),
+            code_commune_vers_epci.get(id_com, "Autres communes du Morbihan (56)"),
+            nom_quartier,
+        )
+
+    return {
+        "modalites": modalites,
+        "listes_chaines": listes_chaines,
+        "chaines_par_pos": chaines_par_pos,
+        "valeurs_defaut": valeurs_defaut,
+        "plage_enfants": plage_enfants,
+        "commune_vers_epci": commune_vers_epci,
+        "infos_qpv": infos_qpv,
+    }
+
+
+def construire_entretiens(df_brut, metabase):
+    """Enrichit la table ENTRETIEN avec les libellés de la métabase et le rattachement territorial."""
+    colonnes_attendues = [
+        "id_entretien", "date_entretien", "annee", "mois", "mois_label",
+        "nb_enfants_charge", "code_mode", "mode", "duree", "sexe", "code_age", "age",
+        "vient_pour", "situation_familiale", "modele_familial", "profession",
+        "code_ressource", "ressource", "code_origine", "origine",
+        "commune_brute", "commune", "epci", "quartier", "est_qpv",
+        "lieu_permanence", "partenaire",
+    ]
+    if len(df_brut) == 0:
+        return pd.DataFrame(columns=colonnes_attendues)
+
+    modalites = metabase["modalites"]
+    commune_vers_epci = metabase["commune_vers_epci"]
+    infos_qpv = metabase["infos_qpv"]
+
+    df = pd.DataFrame()
+    df["id_entretien"] = pd.to_numeric(df_brut["num"], errors="coerce").astype("Int64")
+    dates = pd.to_datetime(df_brut["date_ent"], errors="coerce")
+    df["date_entretien"] = dates.dt.strftime("%Y-%m-%d")
+    df["annee"] = dates.dt.year.astype("Int64")
+    df["mois"] = dates.dt.month.astype("Int64")
+    df["mois_label"] = df["mois"].map(MOIS_LABELS)
+    df["nb_enfants_charge"] = pd.to_numeric(df_brut["enfant"], errors="coerce")
+
+    # Traduction des codes en libellés lisibles depuis MODALITE
+    df["code_mode"] = df_brut["mode"].map(nettoyer_code)
+    df["mode"] = df["code_mode"].map(modalites.get(("ENTRETIEN", 3), {}))
+    df["duree"] = df_brut["duree"].map(nettoyer_code).map(modalites.get(("ENTRETIEN", 4), {}))
+    df["sexe"] = df_brut["sexe"].map(nettoyer_code).map(modalites.get(("ENTRETIEN", 5), {}))
+    df["code_age"] = df_brut["age"].map(nettoyer_code).fillna("nc")
+    df["age"] = df["code_age"].map(modalites.get(("ENTRETIEN", 6), {})).fillna("Non renseigné")
+    df["vient_pour"] = df_brut["vient_pr"].map(nettoyer_code).map(modalites.get(("ENTRETIEN", 7), {}))
+    df["situation_familiale"] = df_brut["sit_fam"].map(nettoyer_code).map(modalites.get(("ENTRETIEN", 8), {}))
+    df["modele_familial"] = df_brut["modele_fam"].map(nettoyer_code).map(modalites.get(("ENTRETIEN", 10), {}))
+    df["profession"] = df_brut["profession"].map(nettoyer_code).map(modalites.get(("ENTRETIEN", 11), {}))
+    df["code_ressource"] = df_brut["ress"].map(nettoyer_code).fillna("11")
+    df["ressource"] = df["code_ressource"].map(modalites.get(("ENTRETIEN", 12), {})).fillna("Non renseigné")
+    df["code_origine"] = df_brut["origine"].map(nettoyer_code)
+    df["origine"] = df["code_origine"].map(modalites.get(("ENTRETIEN", 13), {}))
+
+    # Résolution géographique : commune -> EPCI + repérage des quartiers QPV
+    communes_brutes = df_brut["commune"].fillna("").astype(str).str.strip()
+    df["commune_brute"] = communes_brutes.replace("", np.nan)
+
+    liste_communes, liste_epcis, liste_quartiers, liste_qpv = [], [], [], []
+    for valeur_commune in communes_brutes:
+        if not valeur_commune:
+            liste_communes.append(None)
+            liste_epcis.append(None)
+            liste_quartiers.append(None)
+            liste_qpv.append(0)
+        elif valeur_commune in infos_qpv:
+            commune_parente, epci, nom_quartier = infos_qpv[valeur_commune]
+            liste_communes.append(commune_parente)
+            liste_epcis.append(epci)
+            liste_quartiers.append(nom_quartier)
+            liste_qpv.append(1)
+        elif valeur_commune in commune_vers_epci:
+            liste_communes.append(valeur_commune)
+            liste_epcis.append(commune_vers_epci[valeur_commune])
+            liste_quartiers.append(None)
+            liste_qpv.append(0)
+        else:
+            epci_defaut = "Hors Morbihan (Hors 56)" if "HORS 56" in valeur_commune.upper() else "Autres communes du Morbihan (56)"
+            liste_communes.append(valeur_commune)
+            liste_epcis.append(epci_defaut)
+            liste_quartiers.append(None)
+            liste_qpv.append(0)
+
+    df["commune"] = liste_communes
+    df["epci"] = liste_epcis
+    df["quartier"] = liste_quartiers
+    df["est_qpv"] = liste_qpv
+
+    # Déduction du lieu de permanence à partir du partenaire
+    partenaires = df_brut["partenaire"].fillna("Néant").astype(str).str.strip()
+    df["partenaire"] = partenaires
+    df["lieu_permanence"] = np.where(
+        partenaires == "PJ AQTA", "PJ AQTA",
+        np.where(partenaires == "PJ Questembert", "PJ Questembert", "Maison du Droit Vannes"),
+    )
+    return df
+
+
+def construire_demandes_solutions(df_demandes_brut, df_solutions_brut, modalites):
+    """Enrichit les tables DEMANDE et SOLUTION avec leurs grands domaines et libellés."""
+    ref_demandes = modalites.get(("DEMANDE", 3), {})
+    if len(df_demandes_brut) > 0:
+        df_demandes = pd.DataFrame()
+        df_demandes["id_entretien"] = pd.to_numeric(df_demandes_brut["num"], errors="coerce").astype("Int64")
+        df_demandes["ordre_demande"] = pd.to_numeric(df_demandes_brut["pos"], errors="coerce").astype("Int64")
+        df_demandes["code_demande"] = df_demandes_brut["nature"].map(nettoyer_code)
+        df_demandes["code_domaine"] = df_demandes["code_demande"].astype(str).str[0]
+        df_demandes["libelle_domaine"] = df_demandes["code_domaine"].map(DOMAINES_DROIT).fillna("Autre")
+        df_demandes["libelle_demande"] = [
+            retirer_prefixe(ref_demandes.get(code, code or ""), DOMAINES_DROIT.get(dom, ""))
+            for code, dom in zip(df_demandes["code_demande"], df_demandes["code_domaine"])
+        ]
+    else:
+        df_demandes = pd.DataFrame(columns=["id_entretien", "ordre_demande", "code_demande", "code_domaine", "libelle_domaine", "libelle_demande"])
+
+    ref_solutions = modalites.get(("SOLUTION", 3), {})
+    if len(df_solutions_brut) > 0:
+        df_solutions = pd.DataFrame()
+        df_solutions["id_entretien"] = pd.to_numeric(df_solutions_brut["num"], errors="coerce").astype("Int64")
+        df_solutions["ordre_reponse"] = pd.to_numeric(df_solutions_brut["pos"], errors="coerce").astype("Int64")
+        df_solutions["code_reponse"] = df_solutions_brut["nature"].map(nettoyer_code)
+        df_solutions["code_cat_reponse"] = df_solutions["code_reponse"].astype(str).str[0]
+        df_solutions["libelle_cat_reponse"] = df_solutions["code_cat_reponse"].map(CATEGORIES_SOLUTIONS).fillna("Autre")
+        df_solutions["libelle_reponse"] = [
+            retirer_prefixe(ref_solutions.get(code, code or ""), CATEGORIES_SOLUTIONS.get(cat, ""))
+            for code, cat in zip(df_solutions["code_reponse"], df_solutions["code_cat_reponse"])
+        ]
+    else:
+        df_solutions = pd.DataFrame(columns=["id_entretien", "ordre_reponse", "code_reponse", "code_cat_reponse", "libelle_cat_reponse", "libelle_reponse"])
+
+    return df_demandes, df_solutions
+
+
+@st.cache_data(ttl=600)
+def charger_donnees(url_bdd):
+    """Charge toutes les tables en mémoire avec un cache de 10 minutes."""
+    db = UniversalDB(url_bdd)
+    df_entretiens_brut = db.read_df("""
         SELECT num, date_ent, mode, duree, sexe, age, vient_pr,
                sit_fam, enfant, modele_fam, profession, ress,
                origine, commune, partenaire
         FROM entretien
         ORDER BY num
     """)
-    df_dem_raw = db.read_df("SELECT num, pos, nature FROM demande")
-    df_sol_raw = db.read_df("SELECT num, pos, nature FROM solution")
-
-    df_mod = db.read_df("SELECT UPPER(tab) AS tab, pos, TRIM(code) AS code, pos_m, TRIM(lib_m) AS lib_m FROM modalite ORDER BY tab, pos, pos_m")
-    df_valc = db.read_df("SELECT UPPER(tab) AS tab, pos, pos_c, TRIM(lib) AS lib FROM valeurs_c ORDER BY tab, pos, pos_c")
-    df_var = db.read_df("SELECT UPPER(tab) AS tab, pos, UPPER(lib) AS lib, defval FROM variable")
-    df_plage = db.read_df("SELECT UPPER(tab) AS tab, pos, val_min, val_max FROM plage")
-    df_agglo = db.read_df("SELECT code_a, nom_a, acronyme FROM agglo")
-    df_commune = db.read_df("SELECT code_c, nom_c, code_a FROM commune")
-    df_quartier = db.read_df("SELECT code_q, nom_q, insee_iris, code_c FROM quartier")
+    df_demandes_brut = db.read_df("SELECT num, pos, nature FROM demande")
+    df_solutions_brut = db.read_df("SELECT num, pos, nature FROM solution")
+    metabase = charger_metabase(db)
 
     try:
-        df_anom = db.read_df("SELECT * FROM anomalie_import ORDER BY id_anomalie")
+        df_anomalies = db.read_df("SELECT * FROM anomalie_import ORDER BY id_anomalie")
     except Exception:
-        df_anom = pd.DataFrame()
-
-    # Dictionnaires de la métabase (MODALITE, VALEURS_C, PLAGE)
-    mod_maps = {}
-    for _, r in df_mod.iterrows():
-        key = (str(r["tab"]), int(r["pos"]))
-        mod_maps.setdefault(key, {})[str(r["code"])] = str(r["lib_m"])
-
-    valc_lists = {}
-    valc_by_posc = {}
-    for _, r in df_valc.iterrows():
-        key = (str(r["tab"]), int(r["pos"]))
-        valc_lists.setdefault(key, []).append(str(r["lib"]))
-        valc_by_posc.setdefault(key, {})[int(r["pos_c"])] = str(r["lib"])
-
-    defval_map = {}
-    for _, r in df_var.iterrows():
-        if pd.notna(r["defval"]):
-            defval_map[(str(r["tab"]), int(r["pos"]))] = int(r["defval"])
-
-    plage_enfant = (0, 13)
-    if len(df_plage) > 0:
-        row_p = df_plage[(df_plage["tab"] == "ENTRETIEN") & (df_plage["pos"].astype(int) == 9)]
-        if len(row_p) > 0:
-            plage_enfant = (int(row_p.iloc[0]["val_min"]), int(row_p.iloc[0]["val_max"]))
-
-    # Dictionnaires géographiques (AGGLO, COMMUNE, QUARTIER)
-    agglo_labels = {}
-    for _, r in df_agglo.iterrows():
-        nom_a = str(r["nom_a"]).strip()
-        acro = str(r["acronyme"]).strip() if pd.notna(r["acronyme"]) else ""
-        agglo_labels[int(r["code_a"])] = f"{acro} — {nom_a}" if acro else nom_a
-
-    commune_to_epci = {}
-    code_c_to_nom = {}
-    code_c_to_epci = {}
-    for _, r in df_commune.iterrows():
-        cc = int(r["code_c"])
-        nom_c = str(r["nom_c"]).strip()
-        code_c_to_nom[cc] = nom_c
-        if pd.notna(r["code_a"]):
-            epci_lbl = agglo_labels.get(int(r["code_a"]), "Autres communes du Morbihan (56)")
-        elif nom_c.upper().startswith("HORS 56"):
-            epci_lbl = "Hors Morbihan (Hors 56)"
-        else:
-            epci_lbl = "Autres communes du Morbihan (56)"
-        commune_to_epci[nom_c] = epci_lbl
-        code_c_to_epci[cc] = epci_lbl
-
-    qpv_info = {}
-    for _, r in df_quartier.iterrows():
-        nom_q = str(r["nom_q"]).strip()
-        cc = int(r["code_c"])
-        qpv_info[nom_q] = {
-            "quartier": nom_q,
-            "commune_parente": code_c_to_nom.get(cc, nom_q),
-            "epci": code_c_to_epci.get(cc, "Autres communes du Morbihan (56)"),
-        }
-
-    # Construction de df_ent enrichi
-    if len(df_ent_raw) == 0:
-        df_ent = pd.DataFrame(columns=[
-            "id_entretien", "date_entretien", "annee", "mois", "mois_label",
-            "nb_enfants_charge", "code_mode", "mode", "duree", "sexe", "code_age", "age",
-            "vient_pour", "situation_familiale", "modele_familial", "profession",
-            "code_ressource", "ressource", "code_origine", "origine",
-            "commune_brute", "commune", "epci", "quartier", "est_qpv",
-            "lieu_permanence", "partenaire",
-        ])
-    else:
-        df_ent = pd.DataFrame()
-        df_ent["id_entretien"] = pd.to_numeric(df_ent_raw["num"], errors="coerce").astype("Int64")
-        dt_series = pd.to_datetime(df_ent_raw["date_ent"], errors="coerce")
-        df_ent["date_entretien"] = dt_series.dt.strftime("%Y-%m-%d")
-        df_ent["annee"] = dt_series.dt.year.astype("Int64")
-        df_ent["mois"] = dt_series.dt.month.astype("Int64")
-        df_ent["mois_label"] = df_ent["mois"].map(MOIS_LABELS)
-        df_ent["nb_enfants_charge"] = pd.to_numeric(df_ent_raw["enfant"], errors="coerce")
-
-        df_ent["code_mode"] = df_ent_raw["mode"].map(_code_str)
-        df_ent["mode"] = df_ent["code_mode"].map(mod_maps.get(("ENTRETIEN", 3), {}))
-        df_ent["duree"] = df_ent_raw["duree"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 4), {}))
-        df_ent["sexe"] = df_ent_raw["sexe"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 5), {}))
-        df_ent["code_age"] = df_ent_raw["age"].map(_code_str).fillna("nc")
-        df_ent["age"] = df_ent["code_age"].map(mod_maps.get(("ENTRETIEN", 6), {})).fillna("Non renseigné")
-        df_ent["vient_pour"] = df_ent_raw["vient_pr"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 7), {}))
-        df_ent["situation_familiale"] = df_ent_raw["sit_fam"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 8), {}))
-        df_ent["modele_familial"] = df_ent_raw["modele_fam"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 10), {}))
-        df_ent["profession"] = df_ent_raw["profession"].map(_code_str).map(mod_maps.get(("ENTRETIEN", 11), {}))
-        df_ent["code_ressource"] = df_ent_raw["ress"].map(_code_str).fillna("11")
-        df_ent["ressource"] = df_ent["code_ressource"].map(mod_maps.get(("ENTRETIEN", 12), {})).fillna("Non renseigné")
-        df_ent["code_origine"] = df_ent_raw["origine"].map(_code_str)
-        df_ent["origine"] = df_ent["code_origine"].map(mod_maps.get(("ENTRETIEN", 13), {}))
-
-        com_brutes = df_ent_raw["commune"].fillna("").astype(str).str.strip()
-        df_ent["commune_brute"] = com_brutes.replace("", np.nan)
-
-        def _resolve_geo(c_val):
-            if not c_val:
-                return None, None, None, 0
-            if c_val in qpv_info:
-                qi = qpv_info[c_val]
-                return qi["commune_parente"], qi["epci"], qi["quartier"], 1
-            if c_val in commune_to_epci:
-                return c_val, commune_to_epci[c_val], None, 0
-            epci_fb = "Hors Morbihan (Hors 56)" if "HORS 56" in c_val.upper() else "Autres communes du Morbihan (56)"
-            return c_val, epci_fb, None, 0
-
-        geo_tuples = [_resolve_geo(v) for v in com_brutes]
-        df_ent["commune"] = [t[0] for t in geo_tuples]
-        df_ent["epci"] = [t[1] for t in geo_tuples]
-        df_ent["quartier"] = [t[2] for t in geo_tuples]
-        df_ent["est_qpv"] = [t[3] for t in geo_tuples]
-
-        part_s = df_ent_raw["partenaire"].fillna("Néant").astype(str).str.strip()
-        df_ent["partenaire"] = part_s
-        df_ent["lieu_permanence"] = np.where(
-            part_s == "PJ AQTA", "PJ AQTA",
-            np.where(part_s == "PJ Questembert", "PJ Questembert", "Maison du Droit Vannes"),
-        )
-
-    # Demandes enrichies
-    dem_mod = mod_maps.get(("DEMANDE", 3), {})
-    if len(df_dem_raw) > 0:
-        df_dem = pd.DataFrame()
-        df_dem["id_entretien"] = pd.to_numeric(df_dem_raw["num"], errors="coerce").astype("Int64")
-        df_dem["ordre_demande"] = pd.to_numeric(df_dem_raw["pos"], errors="coerce").astype("Int64")
-        df_dem["code_demande"] = df_dem_raw["nature"].map(_code_str)
-        df_dem["code_domaine"] = df_dem["code_demande"].astype(str).str[0]
-        df_dem["libelle_domaine"] = df_dem["code_domaine"].map(DOMAINES_DROIT).fillna("Autre")
-        df_dem["libelle_demande"] = [
-            _strip_prefix(dem_mod.get(c, c or ""), DOMAINES_DROIT.get(d, ""))
-            for c, d in zip(df_dem["code_demande"], df_dem["code_domaine"])
-        ]
-    else:
-        df_dem = pd.DataFrame(columns=["id_entretien", "ordre_demande", "code_demande", "code_domaine", "libelle_domaine", "libelle_demande"])
-
-    # Solutions enrichies
-    sol_mod = mod_maps.get(("SOLUTION", 3), {})
-    if len(df_sol_raw) > 0:
-        df_rep = pd.DataFrame()
-        df_rep["id_entretien"] = pd.to_numeric(df_sol_raw["num"], errors="coerce").astype("Int64")
-        df_rep["ordre_reponse"] = pd.to_numeric(df_sol_raw["pos"], errors="coerce").astype("Int64")
-        df_rep["code_reponse"] = df_sol_raw["nature"].map(_code_str)
-        df_rep["code_cat_reponse"] = df_rep["code_reponse"].astype(str).str[0]
-        df_rep["libelle_cat_reponse"] = df_rep["code_cat_reponse"].map(CATEGORIES_SOLUTIONS).fillna("Autre")
-        df_rep["libelle_reponse"] = [
-            _strip_prefix(sol_mod.get(c, c or ""), CATEGORIES_SOLUTIONS.get(cat, ""))
-            for c, cat in zip(df_rep["code_reponse"], df_rep["code_cat_reponse"])
-        ]
-    else:
-        df_rep = pd.DataFrame(columns=["id_entretien", "ordre_reponse", "code_reponse", "code_cat_reponse", "libelle_cat_reponse", "libelle_reponse"])
-
-    meta = {
-        "mod_maps": mod_maps,
-        "valc_lists": valc_lists,
-        "valc_by_posc": valc_by_posc,
-        "defval_map": defval_map,
-        "plage_enfant": plage_enfant,
-    }
-    return df_ent, df_dem, df_rep, df_anom, meta
-
-
-@st.cache_data(ttl=600)
-def load_data(db_url_key):
-    db = UniversalDB(db_url_key)
-    result = _load_all_from_db(db)
+        df_anomalies = pd.DataFrame()
     db.close()
-    return result
+
+    df_entretiens = construire_entretiens(df_entretiens_brut, metabase)
+    df_demandes, df_solutions = construire_demandes_solutions(df_demandes_brut, df_solutions_brut, metabase["modalites"])
+    return df_entretiens, df_demandes, df_solutions, df_anomalies, metabase
 
 
+# Connexion et chargement initial
+URL_BDD = recuperer_url_bdd()
 try:
-    df_ent, df_dem, df_rep, df_anom, meta = load_data(CLIENT_DB_URL)
-except Exception as exc:
+    df_entretiens, df_demandes, df_solutions, df_anomalies, metabase = charger_donnees(URL_BDD)
+except Exception as erreur:
     st.error("Impossible d'accéder à la base de données pour le moment. Veuillez réessayer.")
     with st.expander("Détail technique"):
-        st.code(str(exc))
+        st.code(str(erreur))
     st.stop()
 
+# Bandeau principal
 st.markdown("""
 <div class="main-header">
     <h1>Maison du Droit de Vannes — Point Justice</h1>
@@ -308,15 +357,19 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-st.sidebar.header("Filtres d'analyse")
-logo_path = os.path.join(os.path.dirname(__file__), "logo_maison_droit.png")
-if os.path.exists(logo_path):
-    st.sidebar.image(logo_path, width=210)
-    st.sidebar.divider()
-annees_dispo = sorted(df_ent["annee"].dropna().astype(int).unique().tolist()) if len(df_ent) > 0 else [2024]
-sel_annees = st.sidebar.multiselect("Année(s)", annees_dispo, default=annees_dispo)
 
-bilan_preset = st.sidebar.selectbox(
+
+# Barre latérale : logo, titre et filtres globaux
+chemin_logo = os.path.join(os.path.dirname(__file__), "logo_maison_droit.png")
+if os.path.exists(chemin_logo):
+    st.sidebar.image(chemin_logo, width=210)
+    st.sidebar.divider()
+st.sidebar.header("Filtres d'analyse")
+
+annees_disponibles = sorted(df_entretiens["annee"].dropna().astype(int).unique().tolist()) if len(df_entretiens) > 0 else [2024]
+annees_selectionnees = st.sidebar.multiselect("Année(s)", annees_disponibles, default=annees_disponibles)
+
+bilan_selectionne = st.sidebar.selectbox(
     "Bilan prédéfini (Financeurs)",
     [
         "Tous les entretiens",
@@ -331,287 +384,262 @@ bilan_preset = st.sidebar.selectbox(
     ],
 )
 
-epci_options = ["Tous"] + sorted(df_ent["epci"].dropna().unique().tolist())
-sel_epci = st.sidebar.selectbox("Territoire (EPCI / Agglomération)", epci_options)
+liste_epci = ["Tous"] + sorted(df_entretiens["epci"].dropna().unique().tolist())
+epci_selectionne = st.sidebar.selectbox("Territoire (EPCI / Agglomération)", liste_epci)
 
-lieu_options = ["Tous"] + sorted(df_ent["lieu_permanence"].dropna().unique().tolist())
-sel_lieu = st.sidebar.selectbox("Lieu de permanence", lieu_options)
+liste_lieux = ["Tous"] + sorted(df_entretiens["lieu_permanence"].dropna().unique().tolist())
+lieu_selectionne = st.sidebar.selectbox("Lieu de permanence", liste_lieux)
 
-mode_options = sorted(df_ent["mode"].dropna().unique().tolist())
-sel_modes = st.sidebar.multiselect("Mode d'entretien", mode_options, default=mode_options)
+liste_modes = sorted(df_entretiens["mode"].dropna().unique().tolist())
+modes_selectionnes = st.sidebar.multiselect("Mode d'entretien", liste_modes, default=liste_modes)
 
-mois_options = sorted(df_ent["mois"].dropna().astype(int).unique().tolist())
-sel_mois = st.sidebar.multiselect(
+liste_mois = sorted(df_entretiens["mois"].dropna().astype(int).unique().tolist())
+mois_selectionnes = st.sidebar.multiselect(
     "Mois",
-    mois_options,
-    default=mois_options,
-    format_func=lambda m: MOIS_LABELS.get(m, str(m)),
+    liste_mois,
+    default=liste_mois,
+    format_func=lambda numero_mois: MOIS_LABELS.get(numero_mois, str(numero_mois)),
 )
 
-df_f = df_ent.copy()
-if len(df_f) > 0:
-    if sel_annees:
-        df_f = df_f[df_f["annee"].isin(sel_annees)]
-    if bilan_preset == "Quartiers Prioritaires (QPV)":
-        df_f = df_f[df_f["est_qpv"] == 1]
-    elif bilan_preset == "Jeunes (-25 ans)":
-        df_f = df_f[df_f["code_age"].isin(["1", "2"])]
-    elif bilan_preset == "Public CAF (Familles avec enfant(s))":
-        df_f = df_f[df_f["nb_enfants_charge"].fillna(0) >= 1]
-    elif bilan_preset == "Ville de Vannes":
-        df_f = df_f[df_f["commune"] == "Vannes"]
-    elif bilan_preset == "Permanences PJ AQTA":
-        df_f = df_f[df_f["lieu_permanence"] == "PJ AQTA"]
-    elif bilan_preset == "Territoire AQTA (Habitants)":
-        df_f = df_f[df_f["epci"].astype(str).str.contains("AQTA", na=False)]
-    elif bilan_preset == "Permanences PJ Questembert":
-        df_f = df_f[df_f["lieu_permanence"] == "PJ Questembert"]
-    elif bilan_preset == "Territoire Questembert Communauté":
-        df_f = df_f[df_f["epci"].astype(str).str.contains("Questembert", na=False)]
+# Application des filtres sur les DataFrames
+df_entretiens_filtres = df_entretiens.copy()
+if len(df_entretiens_filtres) > 0:
+    if annees_selectionnees:
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["annee"].isin(annees_selectionnees)]
 
-    if sel_epci != "Tous":
-        df_f = df_f[df_f["epci"] == sel_epci]
-    if sel_lieu != "Tous":
-        df_f = df_f[df_f["lieu_permanence"] == sel_lieu]
-    if sel_modes:
-        df_f = df_f[df_f["mode"].isin(sel_modes)]
-    if sel_mois:
-        df_f = df_f[df_f["mois"].isin(sel_mois)]
+    if bilan_selectionne == "Quartiers Prioritaires (QPV)":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["est_qpv"] == 1]
+    elif bilan_selectionne == "Jeunes (-25 ans)":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["code_age"].isin(["1", "2"])]
+    elif bilan_selectionne == "Public CAF (Familles avec enfant(s))":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["nb_enfants_charge"].fillna(0) >= 1]
+    elif bilan_selectionne == "Ville de Vannes":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["commune"] == "Vannes"]
+    elif bilan_selectionne == "Permanences PJ AQTA":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["lieu_permanence"] == "PJ AQTA"]
+    elif bilan_selectionne == "Territoire AQTA (Habitants)":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["epci"].astype(str).str.contains("AQTA", na=False)]
+    elif bilan_selectionne == "Permanences PJ Questembert":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["lieu_permanence"] == "PJ Questembert"]
+    elif bilan_selectionne == "Territoire Questembert Communauté":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["epci"].astype(str).str.contains("Questembert", na=False)]
 
-ids_filtres = set(df_f["id_entretien"].dropna()) if len(df_f) > 0 else set()
-dem_f = df_dem[df_dem["id_entretien"].isin(ids_filtres)] if len(df_dem) > 0 else df_dem
-rep_f = df_rep[df_rep["id_entretien"].isin(ids_filtres)] if len(df_rep) > 0 else df_rep
+    if epci_selectionne != "Tous":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["epci"] == epci_selectionne]
+    if lieu_selectionne != "Tous":
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["lieu_permanence"] == lieu_selectionne]
+    if modes_selectionnes:
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["mode"].isin(modes_selectionnes)]
+    if mois_selectionnes:
+        df_entretiens_filtres = df_entretiens_filtres[df_entretiens_filtres["mois"].isin(mois_selectionnes)]
 
-tab_dash, tab_saisie, tab_afc, tab_export, tab_qualite = st.tabs([
+ids_entretiens_filtres = set(df_entretiens_filtres["id_entretien"].dropna()) if len(df_entretiens_filtres) > 0 else set()
+df_demandes_filtrees = df_demandes[df_demandes["id_entretien"].isin(ids_entretiens_filtres)] if len(df_demandes) > 0 else df_demandes
+df_solutions_filtrees = df_solutions[df_solutions["id_entretien"].isin(ids_entretiens_filtres)] if len(df_solutions) > 0 else df_solutions
+
+# Navigation par onglets
+onglet_dashboard, onglet_saisie, onglet_afc, onglet_export, onglet_audit = st.tabs([
     "Tableau de bord dataviz",
     "Saisie entretien",
     "Profils des appelants (AFC)",
     "Export Excel",
-    f"Journal d'audit ETL ({len(df_anom)})",
+    f"Journal d'audit ETL ({len(df_anomalies)})",
 ])
 
-with tab_dash:
-    nb_ent = len(df_f)
-    nb_dem = len(dem_f)
-    ratio_dem = (nb_dem / nb_ent) if nb_ent > 0 else 0
-    pct_femmes = (df_f["sexe"].eq("Femme").mean() * 100) if nb_ent > 0 else 0
-    pct_qpv = (df_f["est_qpv"].eq(1).mean() * 100) if nb_ent > 0 else 0
-    pct_tot = (nb_ent / len(df_ent) * 100) if len(df_ent) > 0 else 0
+# --- ONGLET 1 : TABLEAU DE BORD ---
+with onglet_dashboard:
+    nb_entretiens = len(df_entretiens_filtres)
+    nb_demandes = len(df_demandes_filtrees)
+    nb_solutions = len(df_solutions_filtrees)
+    ratio_demandes = (nb_demandes / nb_entretiens) if nb_entretiens > 0 else 0
+    ratio_solutions = (nb_solutions / nb_entretiens) if nb_entretiens > 0 else 0
+    part_femmes = (df_entretiens_filtres["sexe"].eq("Femme").mean() * 100) if nb_entretiens > 0 else 0
+    part_hommes = (df_entretiens_filtres["sexe"].eq("Homme").mean() * 100) if nb_entretiens > 0 else 0
+    part_qpv = (df_entretiens_filtres["est_qpv"].eq(1).mean() * 100) if nb_entretiens > 0 else 0
+    part_total = (nb_entretiens / len(df_entretiens) * 100) if len(df_entretiens) > 0 else 0
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Entretiens qualifiés", f"{nb_ent:,}".replace(",", " "), f"{pct_tot:.1f}% du total")
-    k2.metric("Demandes enregistrées", f"{nb_dem:,}".replace(",", " "), f"{ratio_dem:.2f} dem. / entretien")
-    k3.metric("Part des femmes", f"{pct_femmes:.1f} %")
-    k4.metric("Public résidant en QPV", f"{pct_qpv:.1f} %", f"{int(df_f['est_qpv'].sum()) if nb_ent > 0 else 0} entretiens")
+    col_kpi1, col_kpi2, col_kpi3, col_kpi4, col_kpi5 = st.columns(5)
+    col_kpi1.metric("Entretiens qualifiés", f"{nb_entretiens:,}".replace(",", " "), f"{part_total:.1f}% du total")
+    col_kpi2.metric("Demandes enregistrées", f"{nb_demandes:,}".replace(",", " "), f"{ratio_demandes:.2f} dem. / entretien")
+    col_kpi3.metric("Solutions apportées", f"{nb_solutions:,}".replace(",", " "), f"{ratio_solutions:.2f} sol. / entretien")
+    col_kpi4.metric("Répartition F / H", f"{part_femmes:.1f} % F", f"{part_hommes:.1f} % H", delta_color="off")
+    col_kpi5.metric("Public résidant en QPV", f"{part_qpv:.1f} %", f"{int(df_entretiens_filtres['est_qpv'].sum()) if nb_entretiens > 0 else 0} entretiens")
 
     st.divider()
 
-    if nb_ent > 0:
-        col1, col2 = st.columns(2)
-        with col1:
+    if nb_entretiens > 0:
+        col_gauche, col_droite = st.columns(2)
+        with col_gauche:
             st.subheader("Évolution mensuelle des entretiens")
-            mensuel = (
-                df_f.groupby(["mois", "mois_label", "mode"], as_index=False)
+            evolution_mensuelle = (
+                df_entretiens_filtres.groupby(["mois", "mois_label", "mode"], as_index=False)
                 .size()
                 .rename(columns={"size": "Entretiens"})
             )
             fig_mois = px.bar(
-                mensuel,
-                x="mois_label",
-                y="Entretiens",
-                color="mode",
-                barmode="stack",
+                evolution_mensuelle, x="mois_label", y="Entretiens", color="mode", barmode="stack",
                 color_discrete_sequence=px.colors.qualitative.Set2,
                 labels={"mois_label": "Mois", "mode": "Mode"},
             )
             fig_mois.update_layout(height=360, margin=dict(l=10, r=10, t=20, b=10))
             st.plotly_chart(fig_mois, use_container_width=True)
 
-        with col2:
+        with col_droite:
             st.subheader("Répartition par domaine de droit")
-            dom_counts = (
-                dem_f.groupby("libelle_domaine", as_index=False)
+            comptage_domaines = (
+                df_demandes_filtrees.groupby("libelle_domaine", as_index=False)
                 .size()
                 .rename(columns={"size": "Demandes"})
-                .sort_values("Demandes", ascending=True)
+                .sort_values("Demandes")
             )
-            fig_dom = px.bar(
-                dom_counts,
-                x="Demandes",
-                y="libelle_domaine",
-                orientation="h",
-                text="Demandes",
-                color="Demandes",
-                color_continuous_scale="Blues",
+            fig_domaines = px.bar(
+                comptage_domaines, x="Demandes", y="libelle_domaine", orientation="h",
+                text="Demandes", color="Demandes", color_continuous_scale="Blues",
                 labels={"libelle_domaine": ""},
             )
-            fig_dom.update_layout(height=360, showlegend=False, coloraxis_showscale=False, margin=dict(l=10, r=10, t=20, b=10))
-            st.plotly_chart(fig_dom, use_container_width=True)
+            fig_domaines.update_layout(height=360, showlegend=False, coloraxis_showscale=False, margin=dict(l=10, r=10, t=20, b=10))
+            st.plotly_chart(fig_domaines, use_container_width=True)
 
-        col3, col4 = st.columns(2)
-        with col3:
+        col_socio, col_territoire = st.columns(2)
+        with col_socio:
             st.subheader("Profil sociodémographique (Âge et Ressources)")
-            sub_c1, sub_c2 = st.columns(2)
-            age_df = df_f[df_f["code_age"] != "nc"].groupby("age", as_index=False).size()
-            fig_age = px.pie(
-                age_df,
-                names="age",
-                values="size",
-                hole=0.45,
-                title="Tranches d'âge",
-                color_discrete_sequence=px.colors.qualitative.Pastel,
-            )
-            fig_age.update_layout(height=320, margin=dict(l=5, r=5, t=35, b=5), legend=dict(orientation="h", y=-0.2))
-            sub_c1.plotly_chart(fig_age, use_container_width=True)
+            sous_col_age, sous_col_ress = st.columns(2)
 
-            ress_df = (
-                df_f[df_f["code_ressource"] != "11"]
+            comptage_ages = df_entretiens_filtres[df_entretiens_filtres["code_age"] != "nc"].groupby("age", as_index=False).size()
+            fig_ages = px.pie(
+                comptage_ages, names="age", values="size", hole=0.45,
+                title="Tranches d'âge", color_discrete_sequence=px.colors.qualitative.Pastel,
+            )
+            fig_ages.update_layout(height=320, margin=dict(l=5, r=5, t=35, b=5), legend=dict(orientation="h", y=-0.2))
+            sous_col_age.plotly_chart(fig_ages, use_container_width=True)
+
+            comptage_ressources = (
+                df_entretiens_filtres[df_entretiens_filtres["code_ressource"] != "11"]
                 .groupby("ressource", as_index=False)
                 .size()
-                .sort_values("size", ascending=True)
+                .sort_values("size")
                 .tail(7)
             )
-            fig_ress = px.bar(
-                ress_df,
-                x="size",
-                y="ressource",
-                orientation="h",
-                title="Principales ressources",
-                labels={"size": "Usagers", "ressource": ""},
+            fig_ressources = px.bar(
+                comptage_ressources, x="size", y="ressource", orientation="h",
+                title="Principales ressources", labels={"size": "Usagers", "ressource": ""},
             )
-            fig_ress.update_traces(marker_color="#2B547E")
-            fig_ress.update_layout(height=320, margin=dict(l=5, r=5, t=35, b=5))
-            sub_c2.plotly_chart(fig_ress, use_container_width=True)
+            fig_ressources.update_traces(marker_color="#2B547E")
+            fig_ressources.update_layout(height=320, margin=dict(l=5, r=5, t=35, b=5))
+            sous_col_ress.plotly_chart(fig_ressources, use_container_width=True)
 
-        with col4:
+        with col_territoire:
             st.subheader("Origine territoriale (EPCI et Quartiers QPV)")
-            epci_df = (
-                df_f.groupby("epci", as_index=False)
+            comptage_epci = (
+                df_entretiens_filtres.groupby("epci", as_index=False)
                 .size()
                 .rename(columns={"size": "Entretiens"})
-                .sort_values("Entretiens", ascending=True)
+                .sort_values("Entretiens")
             )
             fig_epci = px.bar(
-                epci_df,
-                x="Entretiens",
-                y="epci",
-                orientation="h",
-                text="Entretiens",
-                labels={"epci": ""},
+                comptage_epci, x="Entretiens", y="epci", orientation="h",
+                text="Entretiens", labels={"epci": ""},
             )
             fig_epci.update_traces(marker_color="#3B7A57")
             fig_epci.update_layout(height=320, margin=dict(l=10, r=10, t=20, b=10))
             st.plotly_chart(fig_epci, use_container_width=True)
 
         st.subheader("Exploration détaillée : Natures de demandes et Solutions apportées")
-        d_col1, d_col2 = st.columns(2)
-        with d_col1:
-            domaines_list = ["Tous les domaines"] + sorted(dem_f["libelle_domaine"].dropna().unique().tolist())
-            sel_dom_detail = st.selectbox("Filtrer les sous-demandes par domaine :", domaines_list)
-            sub_dem = dem_f if sel_dom_detail == "Tous les domaines" else dem_f[dem_f["libelle_domaine"] == sel_dom_detail]
-            top_nat = (
-                sub_dem.groupby("libelle_demande", as_index=False)
+        col_detail_dem, col_detail_sol = st.columns(2)
+        with col_detail_dem:
+            liste_domaines = ["Tous les domaines"] + sorted(df_demandes_filtrees["libelle_domaine"].dropna().unique().tolist())
+            domaine_filtre = st.selectbox("Filtrer les sous-demandes par domaine :", liste_domaines)
+            demandes_detail = df_demandes_filtrees if domaine_filtre == "Tous les domaines" else df_demandes_filtrees[df_demandes_filtrees["libelle_domaine"] == domaine_filtre]
+            top_natures = (
+                demandes_detail.groupby("libelle_demande", as_index=False)
                 .size()
                 .rename(columns={"size": "Occurrences"})
                 .sort_values("Occurrences", ascending=False)
                 .head(10)
             )
-            st.dataframe(top_nat, use_container_width=True, hide_index=True)
+            st.dataframe(top_natures, use_container_width=True, hide_index=True)
 
-        with d_col2:
-            top_rep = (
-                rep_f.groupby(["libelle_cat_reponse", "libelle_reponse"], as_index=False)
+        with col_detail_sol:
+            top_solutions = (
+                df_solutions_filtrees.groupby(["libelle_cat_reponse", "libelle_reponse"], as_index=False)
                 .size()
                 .rename(columns={"libelle_cat_reponse": "Catégorie", "libelle_reponse": "Solution / Orientation", "size": "Occurrences"})
                 .sort_values("Occurrences", ascending=False)
                 .head(10)
             )
-            st.dataframe(top_rep, use_container_width=True, hide_index=True)
+            st.dataframe(top_solutions, use_container_width=True, hide_index=True)
     else:
         st.info("Aucune donnée disponible pour la sélection en cours.")
 
-with tab_saisie:
-    st.subheader("Enregistrer un nouvel entretien (formulaire piloté par la métabase)")
-    mod_maps = meta["mod_maps"]
-    valc_lists = meta["valc_lists"]
-    valc_by_posc = meta["valc_by_posc"]
-    defval_map = meta["defval_map"]
-    enft_min, enft_max = meta["plage_enfant"]
+# --- ONGLET 2 : SAISIE ENTRETIEN ---
+with onglet_saisie:
+    st.subheader("Enregistrer un nouvel entretien")
+    modalites = metabase["modalites"]
+    enfant_min, enfant_max = metabase["plage_enfants"]
 
-    modes_ref = mod_maps.get(("ENTRETIEN", 3), {})
-    durees_ref = mod_maps.get(("ENTRETIEN", 4), {})
-    sexes_ref = mod_maps.get(("ENTRETIEN", 5), {})
-    ages_ref = mod_maps.get(("ENTRETIEN", 6), {})
-    vp_ref = mod_maps.get(("ENTRETIEN", 7), {})
-    sf_ref = mod_maps.get(("ENTRETIEN", 8), {})
-    mf_ref = mod_maps.get(("ENTRETIEN", 10), {})
-    prof_ref = mod_maps.get(("ENTRETIEN", 11), {})
-    ress_ref = mod_maps.get(("ENTRETIEN", 12), {})
-    orig_ref = mod_maps.get(("ENTRETIEN", 13), {})
-    dem_ref = mod_maps.get(("DEMANDE", 3), {})
-    sol_ref = mod_maps.get(("SOLUTION", 3), {})
+    ref_modes = modalites.get(("ENTRETIEN", 3), {})
+    ref_durees = modalites.get(("ENTRETIEN", 4), {})
+    ref_sexes = modalites.get(("ENTRETIEN", 5), {})
+    ref_ages = modalites.get(("ENTRETIEN", 6), {})
+    ref_vient_pour = modalites.get(("ENTRETIEN", 7), {})
+    ref_situation_fam = modalites.get(("ENTRETIEN", 8), {})
+    ref_modele_fam = modalites.get(("ENTRETIEN", 10), {})
+    ref_professions = modalites.get(("ENTRETIEN", 11), {})
+    ref_ressources = modalites.get(("ENTRETIEN", 12), {})
+    ref_origines = modalites.get(("ENTRETIEN", 13), {})
+    ref_demandes = modalites.get(("DEMANDE", 3), {})
+    ref_solutions = modalites.get(("SOLUTION", 3), {})
 
-    communes_ref = valc_lists.get(("ENTRETIEN", 14), ["Vannes"])
-    partenaires_ref = valc_lists.get(("ENTRETIEN", 15), ["Néant"])
+    liste_communes = metabase["listes_chaines"].get(("ENTRETIEN", 14), ["Vannes"])
+    liste_partenaires = metabase["listes_chaines"].get(("ENTRETIEN", 15), ["Néant"])
 
-    # Commune par défaut issue de VARIABLE.defval (261 -> Vannes)
-    def_com_pos = defval_map.get(("ENTRETIEN", 14))
-    def_com_lib = valc_by_posc.get(("ENTRETIEN", 14), {}).get(def_com_pos, "Vannes")
-    def_com_idx = communes_ref.index(def_com_lib) if def_com_lib in communes_ref else 0
+    # Pré-sélection de la commune par défaut définie dans VARIABLE.defval (Vannes)
+    pos_commune_defaut = metabase["valeurs_defaut"].get(("ENTRETIEN", 14))
+    lib_commune_defaut = metabase["chaines_par_pos"].get(("ENTRETIEN", 14), {}).get(pos_commune_defaut, "Vannes")
+    index_commune_defaut = liste_communes.index(lib_commune_defaut) if lib_commune_defaut in liste_communes else 0
 
     with st.form("form_nouvel_entretien", clear_on_submit=True):
         st.markdown("**1. Rubrique Entretien et Partenaire**")
-        c1, c2, c3, c4 = st.columns(4)
-        f_date = c1.date_input("Date de l'entretien", value=date.today())
-        f_mode = c2.selectbox("Mode d'entretien *", list(modes_ref.keys()), format_func=lambda k: f"{k} - {modes_ref[k]}")
-        f_duree = c3.selectbox("Durée", list(durees_ref.keys()), format_func=lambda k: f"{k} - {durees_ref[k]}")
-        f_part = c4.selectbox("Partenaire / Permanence", partenaires_ref)
+        col1, col2, col3, col4 = st.columns(4)
+        saisie_date = col1.date_input("Date de l'entretien", value=date.today())
+        saisie_mode = col2.selectbox("Mode d'entretien *", list(ref_modes.keys()), format_func=lambda code: f"{code} - {ref_modes[code]}")
+        saisie_duree = col3.selectbox("Durée", list(ref_durees.keys()), format_func=lambda code: f"{code} - {ref_durees[code]}")
+        saisie_partenaire = col4.selectbox("Partenaire / Permanence", liste_partenaires)
 
         st.markdown("**2. Rubrique Usager et Résidence**")
-        u1, u2, u3, u4 = st.columns(4)
-        f_sexe = u1.selectbox("Sexe / Type usager", list(sexes_ref.keys()), format_func=lambda k: f"{k} - {sexes_ref[k]}")
-        age_keys = [None] + list(ages_ref.keys())
-        f_age = u2.selectbox("Tranche d'âge", age_keys, index=3 if len(age_keys) > 3 else 0, format_func=lambda k: "Non renseigné" if k is None else f"{k} - {ages_ref[k]}")
-        vp_keys = [None] + list(vp_ref.keys())
-        f_vp = u3.selectbox("Vient pour", vp_keys, index=1 if len(vp_keys) > 1 else 0, format_func=lambda k: "Non renseigné" if k is None else f"{k} - {vp_ref[k]}")
-        f_com = u4.selectbox("Commune ou Quartier QPV", communes_ref, index=def_com_idx)
+        col_u1, col_u2, col_u3, col_u4 = st.columns(4)
+        saisie_sexe = col_u1.selectbox("Sexe / Type usager", list(ref_sexes.keys()), format_func=lambda code: f"{code} - {ref_sexes[code]}")
+        options_ages = [None] + list(ref_ages.keys())
+        saisie_age = col_u2.selectbox("Tranche d'âge", options_ages, index=3 if len(options_ages) > 3 else 0, format_func=lambda code: "Non renseigné" if code is None else f"{code} - {ref_ages[code]}")
+        options_vient_pour = [None] + list(ref_vient_pour.keys())
+        saisie_vient_pour = col_u3.selectbox("Vient pour", options_vient_pour, index=1 if len(options_vient_pour) > 1 else 0, format_func=lambda code: "Non renseigné" if code is None else f"{code} - {ref_vient_pour[code]}")
+        saisie_commune = col_u4.selectbox("Commune ou Quartier QPV", liste_communes, index=index_commune_defaut)
 
-        u5, u6, u7, u8 = st.columns(4)
-        f_sf = u5.selectbox("Situation familiale", list(sf_ref.keys()), format_func=lambda k: f"{k} - {sf_ref[k]}")
-        f_enfts = u6.number_input(f"Nombre d'enfants à charge ({enft_min} à {enft_max})", min_value=enft_min, max_value=enft_max, value=0, step=1)
-        mf_keys = [None] + list(mf_ref.keys())
-        f_mf = u7.selectbox("Modèle familial", mf_keys, format_func=lambda k: "Non applicable / Sans enfant" if k is None else f"{k} - {mf_ref[k]}")
-        f_prof = u8.selectbox("Profession", list(prof_ref.keys()), index=5 if len(prof_ref) > 5 else 0, format_func=lambda k: f"{k} - {prof_ref[k]}")
+        col_u5, col_u6, col_u7, col_u8 = st.columns(4)
+        saisie_sit_fam = col_u5.selectbox("Situation familiale", list(ref_situation_fam.keys()), format_func=lambda code: f"{code} - {ref_situation_fam[code]}")
+        saisie_enfants = col_u6.number_input(f"Nombre d'enfants à charge ({enfant_min} à {enfant_max})", min_value=enfant_min, max_value=enfant_max, value=0, step=1)
+        options_modele_fam = [None] + list(ref_modele_fam.keys())
+        saisie_modele_fam = col_u7.selectbox("Modèle familial", options_modele_fam, format_func=lambda code: "Non applicable / Sans enfant" if code is None else f"{code} - {ref_modele_fam[code]}")
+        saisie_profession = col_u8.selectbox("Profession", list(ref_professions.keys()), index=5 if len(ref_professions) > 5 else 0, format_func=lambda code: f"{code} - {ref_professions[code]}")
 
-        u9, u10 = st.columns(2)
-        f_ress = u9.selectbox("Ressource principale", list(ress_ref.keys()), format_func=lambda k: f"{k} - {ress_ref[k]}")
-        orig_keys = [None] + list(orig_ref.keys())
-        f_orig = u10.selectbox("Repérage du dispositif (Origine)", orig_keys, index=1 if len(orig_keys) > 1 else 0, format_func=lambda k: "Non renseigné" if k is None else f"{k} - {orig_ref[k]}")
+        col_u9, col_u10 = st.columns(2)
+        saisie_ressource = col_u9.selectbox("Ressource principale", list(ref_ressources.keys()), format_func=lambda code: f"{code} - {ref_ressources[code]}")
+        options_origines = [None] + list(ref_origines.keys())
+        saisie_origine = col_u10.selectbox("Repérage du dispositif (Origine)", options_origines, index=1 if len(options_origines) > 1 else 0, format_func=lambda code: "Non renseigné" if code is None else f"{code} - {ref_origines[code]}")
 
         st.markdown("**3. Rubriques Demande et Solution**")
-        d_sel1, d_sel2 = st.columns(2)
-        default_dem = ["1b"] if "1b" in dem_ref else list(dem_ref.keys())[:1]
-        default_sol = ["1"] if "1" in sol_ref else list(sol_ref.keys())[:1]
-        f_dems = d_sel1.multiselect(
-            "Demande(s) par ordre de priorité *",
-            list(dem_ref.keys()),
-            default=default_dem,
-            format_func=lambda k: f"{k} - {dem_ref[k]}",
-        )
-        f_sols = d_sel2.multiselect(
-            "Solution(s) / Orientation(s) apportée(s) *",
-            list(sol_ref.keys()),
-            default=default_sol,
-            format_func=lambda k: f"{k} - {sol_ref[k]}",
-        )
+        col_dem, col_sol = st.columns(2)
+        demande_defaut = ["1b"] if "1b" in ref_demandes else list(ref_demandes.keys())[:1]
+        solution_defaut = ["1"] if "1" in ref_solutions else list(ref_solutions.keys())[:1]
+        saisie_demandes = col_dem.multiselect("Demande(s) par ordre de priorité *", list(ref_demandes.keys()), default=demande_defaut, format_func=lambda code: f"{code} - {ref_demandes[code]}")
+        saisie_solutions = col_sol.multiselect("Solution(s) / Orientation(s) apportée(s) *", list(ref_solutions.keys()), default=solution_defaut, format_func=lambda code: f"{code} - {ref_solutions[code]}")
 
-        submitted = st.form_submit_button("Enregistrer l'entretien", type="primary")
-        if submitted:
-            if not f_dems or not f_sols:
+        if st.form_submit_button("Enregistrer l'entretien", type="primary"):
+            if not saisie_demandes or not saisie_solutions:
                 st.error("Veuillez sélectionner au moins une demande et une solution.")
             else:
-                db = UniversalDB(CLIENT_DB_URL)
-                new_num = db.insert_returning_id(
+                db = UniversalDB(URL_BDD)
+                nouvel_id = db.insert_returning_id(
                     """
                     INSERT INTO entretien (
                         date_ent, mode, duree, sexe, age, vient_pr,
@@ -620,121 +648,197 @@ with tab_saisie:
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING num
                     """,
                     (
-                        f_date.isoformat(),
-                        int(f_mode),
-                        int(f_duree),
-                        int(f_sexe),
-                        int(f_age) if f_age is not None else None,
-                        int(f_vp) if f_vp is not None else None,
-                        f_sf,
-                        int(f_enfts),
-                        int(f_mf) if f_mf is not None else None,
-                        int(f_prof),
-                        int(f_ress),
-                        f_orig,
-                        f_com,
-                        f_part,
+                        saisie_date.isoformat(),
+                        int(saisie_mode),
+                        int(saisie_duree),
+                        int(saisie_sexe),
+                        int(saisie_age) if saisie_age is not None else None,
+                        int(saisie_vient_pour) if saisie_vient_pour is not None else None,
+                        saisie_sit_fam,
+                        int(saisie_enfants),
+                        int(saisie_modele_fam) if saisie_modele_fam is not None else None,
+                        int(saisie_profession),
+                        int(saisie_ressource),
+                        saisie_origine,
+                        saisie_commune,
+                        saisie_partenaire,
                     ),
                 )
-                new_num_int = int(new_num)
-                db.bulk_insert(
-                    "demande",
-                    ["num", "pos", "nature"],
-                    [(new_num_int, idx_d, code_d) for idx_d, code_d in enumerate(f_dems, 1)],
-                )
-                db.bulk_insert(
-                    "solution",
-                    ["num", "pos", "nature"],
-                    [(new_num_int, idx_s, code_s) for idx_s, code_s in enumerate(f_sols, 1)],
-                )
+                id_entretien_cree = int(nouvel_id)
+                db.bulk_insert("demande", ["num", "pos", "nature"], [(id_entretien_cree, ordre, code) for ordre, code in enumerate(saisie_demandes, 1)])
+                db.bulk_insert("solution", ["num", "pos", "nature"], [(id_entretien_cree, ordre, code) for ordre, code in enumerate(saisie_solutions, 1)])
                 db.commit()
                 db.close()
+
+                # On vide le cache pour rafraîchir immédiatement le tableau de bord
                 st.cache_data.clear()
-                st.success(f"Entretien n°{new_num_int} enregistré en base.")
+                st.success(f"Entretien n°{id_entretien_cree} enregistré en base.")
                 st.rerun()
 
-with tab_afc:
+# On mémorise la fiche créée pour pouvoir l'imprimer ou l'exporter en Excel
+                st.session_state["derniere_fiche"] = {
+                    "N° entretien": id_entretien_cree,
+                    "Date": saisie_date.strftime("%d/%m/%Y"),
+                    "Mode d'entretien": f"{saisie_mode} - {ref_modes.get(saisie_mode, '')}",
+                    "Durée": f"{saisie_duree} - {ref_durees.get(saisie_duree, '')}",
+                    "Partenaire / Permanence": saisie_partenaire,
+                    "Sexe / Type usager": f"{saisie_sexe} - {ref_sexes.get(saisie_sexe, '')}",
+                    "Tranche d'âge": "Non renseigné" if saisie_age is None else f"{saisie_age} - {ref_ages.get(saisie_age, '')}",
+                    "Vient pour": "Non renseigné" if saisie_vient_pour is None else f"{saisie_vient_pour} - {ref_vient_pour.get(saisie_vient_pour, '')}",
+                    "Commune / Quartier": saisie_commune,
+                    "Situation familiale": f"{saisie_sit_fam} - {ref_situation_fam.get(saisie_sit_fam, '')}",
+                    "Enfants à charge": int(saisie_enfants),
+                    "Modèle familial": "Non applicable" if saisie_modele_fam is None else f"{saisie_modele_fam} - {ref_modele_fam.get(saisie_modele_fam, '')}",
+                    "Profession": f"{saisie_profession} - {ref_professions.get(saisie_profession, '')}",
+                    "Ressource principale": f"{saisie_ressource} - {ref_ressources.get(saisie_ressource, '')}",
+                    "Origine du contact": "Non renseigné" if saisie_origine is None else f"{saisie_origine} - {ref_origines.get(saisie_origine, '')}",
+                    "Demande(s)": " | ".join(f"{c} - {ref_demandes.get(c, '')}" for c in saisie_demandes),
+                    "Solution(s)": " | ".join(f"{c} - {ref_solutions.get(c, '')}" for c in saisie_solutions),
+                }
+
+                # On vide le cache pour rafraîchir immédiatement le tableau de bord
+                st.cache_data.clear()
+                st.rerun()
+
+    # Affichage de la dernière fiche enregistrée avec export Excel et impression
+    if "derniere_fiche" in st.session_state:
+        fiche = st.session_state["derniere_fiche"]
+        num_fiche = fiche["N° entretien"]
+        st.success(f"Entretien n°{num_fiche} enregistré en base.")
+
+        df_fiche = pd.DataFrame(list(fiche.items()), columns=["Champ", "Valeur"])
+        with st.expander(f"Aperçu de la fiche n°{num_fiche}", expanded=True):
+            st.dataframe(df_fiche, use_container_width=True, hide_index=True)
+
+            # Génération du fichier Excel individuel
+            buffer_fiche = io.BytesIO()
+            with pd.ExcelWriter(buffer_fiche, engine="openpyxl") as writer:
+                df_fiche.to_excel(writer, sheet_name=f"Fiche_{num_fiche}", index=False)
+
+            col_btn_xlsx, col_btn_print = st.columns(2)
+            with col_btn_xlsx:
+                st.download_button(
+                    label="Enregistrer la fiche en Excel (.xlsx)",
+                    data=buffer_fiche.getvalue(),
+                    file_name=f"Fiche_Entretien_{num_fiche}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                )
+
+            with col_btn_print:
+                lignes_html = "".join(
+                    f"<tr><th style='text-align:left;padding:6px 10px;border:1px solid #CBD5E1;background:#F8FAFC;width:35%;'>{champ}</th>"
+                    f"<td style='padding:6px 10px;border:1px solid #CBD5E1;'>{valeur}</td></tr>"
+                    for champ, valeur in fiche.items()
+                )
+                html_impression = f"""
+                <button onclick="imprimerFiche()" style="
+                    width:100%; height:38px; background:#1E3A5F; color:white; border:none;
+                    border-radius:8px; font-size:14px; font-weight:500; cursor:pointer;
+                    font-family:sans-serif;">
+                    Imprimer la fiche (ou PDF)
+                </button>
+                <script>
+                function imprimerFiche() {{
+                    const fenetre = window.open('', '_blank', 'width=800,height=900');
+                    fenetre.document.write(`
+                        <html><head><title>Fiche Entretien n°{num_fiche}</title></head>
+                        <body style="font-family:Arial,sans-serif;padding:24px;color:#1E293B;">
+                            <h2 style="color:#1E3A5F;margin-bottom:4px;">Maison du Droit de Vannes — Point Justice</h2>
+                            <p style="margin-top:0;color:#475569;">Fiche récapitulative d'entretien n°{num_fiche}</p>
+                            <table style="width:100%;border-collapse:collapse;font-size:13px;">{lignes_html}</table>
+                        </body></html>
+                    `);
+                    fenetre.document.close();
+                    fenetre.focus();
+                    fenetre.print();
+                }}
+                </script>
+                """
+                components.html(html_impression, height=45)
+                
+# --- ONGLET 3 : ANALYSE FACTORIELLE DES CORRESPONDANCES (AFC) ---
+with onglet_afc:
     st.subheader("Analyse Factorielle des Correspondances (AFC) : Profils des appelants")
-    var_profil = st.selectbox(
+    variables_profil = {
+        "age": "Tranche d'âge de l'usager",
+        "ressource": "Type de ressource principale",
+        "profession": "Catégorie socioprofessionnelle",
+        "epci": "Territoire (EPCI / Agglomération)",
+    }
+    variable_choisie = st.selectbox(
         "Variable de profil à croiser avec les Domaines de droit :",
-        ["age", "ressource", "profession", "epci"],
-        format_func=lambda x: {
-            "age": "Tranche d'âge de l'usager",
-            "ressource": "Type de ressource principale",
-            "profession": "Catégorie socioprofessionnelle",
-            "epci": "Territoire (EPCI / Agglomération)",
-        }[x],
+        list(variables_profil.keys()),
+        format_func=lambda cle: variables_profil[cle],
     )
 
-    if len(df_f) > 0 and len(dem_f) > 0:
-        df_merge_afc = dem_f.merge(df_f[["id_entretien", var_profil]], on="id_entretien")
-        df_merge_afc = df_merge_afc[~df_merge_afc[var_profil].isin(["Non renseigné"])].dropna()
+    if len(df_entretiens_filtres) > 0 and len(df_demandes_filtrees) > 0:
+        df_croisement = df_demandes_filtrees.merge(df_entretiens_filtres[["id_entretien", variable_choisie]], on="id_entretien")
+        df_croisement = df_croisement[df_croisement[variable_choisie] != "Non renseigné"].dropna()
+        tableau_contingence = pd.crosstab(df_croisement[variable_choisie], df_croisement["libelle_domaine"])
 
-        ct = pd.crosstab(df_merge_afc[var_profil], df_merge_afc["libelle_domaine"])
-        if ct.shape[0] >= 3 and ct.shape[1] >= 3:
-            N = ct.values.sum()
-            P = ct.values / N
-            r = P.sum(axis=1, keepdims=True)
-            c_vec = P.sum(axis=0, keepdims=True)
-            S = (P - r @ c_vec) / np.sqrt(r @ c_vec)
-            U, s_vals, Vt = np.linalg.svd(S, full_matrices=False)
-            eig = s_vals ** 2
-            inertia = eig / eig.sum() * 100
+        if tableau_contingence.shape[0] >= 3 and tableau_contingence.shape[1] >= 3:
+            # 1. Matrice des fréquences relatives et marges lignes / colonnes
+            matrice_freq = tableau_contingence.values / tableau_contingence.values.sum()
+            marge_lignes = matrice_freq.sum(axis=1, keepdims=True)
+            marge_colonnes = matrice_freq.sum(axis=0, keepdims=True)
 
-            row_coords = (U[:, :2] * s_vals[:2]) / np.sqrt(r)
-            col_coords = (Vt[:2, :].T * s_vals[:2]) / np.sqrt(c_vec.T)
+            # 2. Matrice des écarts à l'indépendance et décomposition SVD
+            matrice_ecarts = (matrice_freq - marge_lignes @ marge_colonnes) / np.sqrt(marge_lignes @ marge_colonnes)
+            U, valeurs_singulieres, Vt = np.linalg.svd(matrice_ecarts, full_matrices=False)
+            inertie_axes = (valeurs_singulieres ** 2) / (valeurs_singulieres ** 2).sum() * 100
+
+            # 3. Coordonnées factorielles sur le premier plan (Axes 1 et 2)
+            coord_lignes = (U[:, :2] * valeurs_singulieres[:2]) / np.sqrt(marge_lignes)
+            coord_colonnes = (Vt[:2, :].T * valeurs_singulieres[:2]) / np.sqrt(marge_colonnes.T)
 
             fig_afc = go.Figure()
             fig_afc.add_trace(go.Scatter(
-                x=row_coords[:, 0], y=row_coords[:, 1],
-                mode="markers+text",
-                text=ct.index.tolist(),
-                textposition="top center",
-                marker=dict(size=12, color="#1E3A5F", symbol="circle"),
-                name="Profils usagers",
+                x=coord_lignes[:, 0], y=coord_lignes[:, 1],
+                mode="markers+text", text=tableau_contingence.index.tolist(), textposition="top center",
+                marker=dict(size=12, color="#1E3A5F", symbol="circle"), name="Profils usagers",
             ))
             fig_afc.add_trace(go.Scatter(
-                x=col_coords[:, 0], y=col_coords[:, 1],
-                mode="markers+text",
-                text=ct.columns.tolist(),
-                textposition="bottom center",
-                marker=dict(size=12, color="#D9534F", symbol="diamond"),
-                name="Domaines de droit",
+                x=coord_colonnes[:, 0], y=coord_colonnes[:, 1],
+                mode="markers+text", text=tableau_contingence.columns.tolist(), textposition="bottom center",
+                marker=dict(size=12, color="#D9534F", symbol="diamond"), name="Domaines de droit",
             ))
             fig_afc.add_hline(y=0, line_dash="dash", line_color="grey", opacity=0.5)
             fig_afc.add_vline(x=0, line_dash="dash", line_color="grey", opacity=0.5)
             fig_afc.update_layout(
-                title=f"Plan factoriel AFC (Axes 1 et 2 = {inertia[0]+inertia[1]:.1f}% de l'inertie totale)",
-                xaxis_title=f"Axe 1 ({inertia[0]:.1f}%)",
-                yaxis_title=f"Axe 2 ({inertia[1]:.1f}%)",
+                title=f"Plan factoriel AFC (Axes 1 et 2 = {inertie_axes[0] + inertie_axes[1]:.1f}% de l'inertie totale)",
+                xaxis_title=f"Axe 1 ({inertie_axes[0]:.1f}%)",
+                yaxis_title=f"Axe 2 ({inertie_axes[1]:.1f}%)",
                 height=520,
             )
             st.plotly_chart(fig_afc, use_container_width=True)
 
             with st.expander("Voir le tableau de contingence croisé (effectifs)"):
-                st.dataframe(ct, use_container_width=True)
+                st.dataframe(tableau_contingence, use_container_width=True)
         else:
             st.warning("Pas assez de modalités après filtrage pour calculer le plan factoriel.")
     else:
         st.info("Aucune donnée disponible pour calculer l'AFC.")
 
-with tab_export:
+# --- ONGLET 4 : EXPORT EXCEL ---
+with onglet_export:
     st.subheader("Export Excel (.xlsx) des données et synthèses")
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df_f.to_excel(writer, sheet_name="Entretiens", index=False)
-        dem_f.to_excel(writer, sheet_name="Demandes", index=False)
-        rep_f.to_excel(writer, sheet_name="Solutions", index=False)
-        if len(dem_f) > 0:
+    fichier_excel_memoire = io.BytesIO()
+    with pd.ExcelWriter(fichier_excel_memoire, engine="openpyxl") as writer:
+        df_entretiens_filtres.to_excel(writer, sheet_name="Entretiens", index=False)
+        df_demandes_filtrees.to_excel(writer, sheet_name="Demandes", index=False)
+        df_solutions_filtrees.to_excel(writer, sheet_name="Solutions", index=False)
+        if len(df_demandes_filtrees) > 0:
             (
-                dem_f.groupby("libelle_domaine", as_index=False)
+                df_demandes_filtrees.groupby("libelle_domaine", as_index=False)
                 .size()
                 .rename(columns={"size": "Nb_Demandes"})
                 .to_excel(writer, sheet_name="Synthese_Domaines", index=False)
             )
-        if len(df_f) > 0:
+        if len(df_entretiens_filtres) > 0:
             (
-                df_f.groupby(["epci", "commune"], as_index=False)
+                df_entretiens_filtres.groupby(["epci", "commune"], as_index=False)
                 .size()
                 .rename(columns={"size": "Nb_Entretiens"})
                 .to_excel(writer, sheet_name="Synthese_Territoires", index=False)
@@ -742,40 +846,41 @@ with tab_export:
 
     st.download_button(
         label="Télécharger l'export Excel (.xlsx)",
-        data=output.getvalue(),
+        data=fichier_excel_memoire.getvalue(),
         file_name="Bilan_Maison_du_Droit_Vannes.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
 
-    if len(df_f) > 0:
-        st.dataframe(df_f.head(50), use_container_width=True, hide_index=True)
+    if len(df_entretiens_filtres) > 0:
+        st.dataframe(df_entretiens_filtres.head(50), use_container_width=True, hide_index=True)
 
-with tab_qualite:
+# --- ONGLET 5 : JOURNAL D'AUDIT ETL ---
+with onglet_audit:
     st.subheader("Journal d'audit ETL : Valeurs atypiques détectées")
-    if len(df_anom) > 0:
-        a1, a2 = st.columns(2)
-        with a1:
+    if len(df_anomalies) > 0:
+        col_synthese, col_detail = st.columns(2)
+        with col_synthese:
             st.markdown("**Synthèse par champ et valeur constatée**")
-            synth_a = (
-                df_anom.groupby(["colonne", "valeur_brute", "type_anomalie"], as_index=False)
+            synthese_anomalies = (
+                df_anomalies.groupby(["colonne", "valeur_brute", "type_anomalie"], as_index=False)
                 .size()
                 .rename(columns={"size": "Occurrences"})
                 .sort_values("Occurrences", ascending=False)
             )
-            st.dataframe(synth_a, use_container_width=True, hide_index=True)
+            st.dataframe(synthese_anomalies, use_container_width=True, hide_index=True)
 
-        with a2:
+        with col_detail:
             st.markdown("**Détail des lignes à vérifier**")
-            filtre_col_a = st.selectbox("Filtrer par champ :", ["Toutes"] + sorted(df_anom["colonne"].unique().tolist()))
-            sub_a = df_anom if filtre_col_a == "Toutes" else df_anom[df_anom["colonne"] == filtre_col_a]
-            cols_disp = [c for c in ["onglet", "cellule_excel", "num_fiche", "colonne", "valeur_brute", "commentaire"] if c in sub_a.columns]
-            st.dataframe(sub_a[cols_disp], use_container_width=True, hide_index=True)
+            champ_filtre = st.selectbox("Filtrer par champ :", ["Toutes"] + sorted(df_anomalies["colonne"].unique().tolist()))
+            anomalies_filtrees = df_anomalies if champ_filtre == "Toutes" else df_anomalies[df_anomalies["colonne"] == champ_filtre]
+            colonnes_affichees = [col for col in ["onglet", "cellule_excel", "num_fiche", "colonne", "valeur_brute", "commentaire"] if col in anomalies_filtrees.columns]
+            st.dataframe(anomalies_filtrees[colonnes_affichees], use_container_width=True, hide_index=True)
 
-        csv_bytes = df_anom.to_csv(sep=";", index=False).encode("utf-8-sig")
+        csv_anomalies = df_anomalies.to_csv(sep=";", index=False).encode("utf-8-sig")
         st.download_button(
             label="Télécharger le suivi des valeurs atypiques (.csv)",
-            data=csv_bytes,
+            data=csv_anomalies,
             file_name="valeurs_atypiques_a_verifier.csv",
             mime="text/csv",
             type="primary",
